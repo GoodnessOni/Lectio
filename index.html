@@ -1,0 +1,170 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <meta name="theme-color" content="#f2efe9" />
+  <meta name="description" content="Lectio helps a class create one shared lecture record, with notes and practice questions linked to their source." />
+  <title>Lectio | Keep the whole lesson</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=Manrope:wght@400;500;600;700;800&display=swap" rel="stylesheet" />
+  <link rel="stylesheet" href="/src/styles.css" />
+</head>
+<body>
+  <div id="app" aria-live="polite">
+    <header class="coco-header">
+      <a class="coco-brand" href="#home" data-action="home" aria-label="Lectio home">
+        <span>LECTI</span>
+        <svg viewBox="0 0 54 46" aria-hidden="true"><ellipse cx="27" cy="23" rx="23" ry="10" transform="rotate(-27 27 23)"/><ellipse cx="27" cy="23" rx="17" ry="7" transform="rotate(-27 27 23)"/><path d="M12 24h3l2-7 3 15 3-20 3 17 3-9 3 7 3-4 3 1"/></svg>
+      </a>
+      <div class="coco-header-actions">
+        <button class="coco-try coco-try-small" data-action="start-open">Try on web</button>
+        <button class="coco-app-button coco-app-button-small" type="button" data-action="app-status" aria-haspopup="dialog" aria-controls="modal">Download app</button>
+      </div>
+    </header>
+
+    <main id="landing-view" class="coco-home">
+      <section class="coco-feature-band" aria-label="What you can do with Lectio">
+        <div class="coco-feature-track" aria-hidden="true">
+          <span>Notes</span><span>Quizzes</span><span>Transcripts</span><span>Audio references</span><span>Board photos</span><span>Offline study</span>
+          <span>Notes</span><span>Quizzes</span><span>Transcripts</span><span>Audio references</span><span>Board photos</span><span>Offline study</span>
+        </div>
+      </section>
+
+      <section class="coco-hero" id="home">
+        <div class="coco-hero-copy">
+          <p class="coco-kicker">A shared record for the classroom</p>
+          <h1>Never miss what your lecturer <span>said.</span></h1>
+          <p class="coco-hero-lede">Your class brings its lecture recordings together in one shared record. Read the notes, return to the source, and keep studying after class.</p>
+          <div class="coco-hero-actions">
+            <button class="coco-try coco-hero-web" data-action="start-open">Try on web</button>
+            <button class="coco-app-button coco-hero-app" type="button" data-action="app-status" aria-haspopup="dialog" aria-controls="modal">Download app</button>
+          </div>
+          <p class="coco-app-note">Mobile app development is underway.</p>
+        </div>
+
+        <section class="coco-video-carousel" id="hero-video-carousel" aria-label="Lecture and study videos" hidden>
+          <div class="coco-video-frame">
+            <video id="hero-video" muted playsinline loop preload="metadata"></video>
+            <div class="coco-video-shade"></div>
+            <div class="coco-video-caption">
+              <strong id="hero-video-title">In the lecture hall</strong>
+            </div>
+            <div class="coco-video-controls">
+              <button type="button" data-action="video-prev" aria-label="Previous video">‹</button>
+              <div class="coco-video-dots" id="hero-video-dots" aria-label="Choose a video"></div>
+              <button type="button" data-action="video-next" aria-label="Next video">›</button>
+            </div>
+          </div>
+        </section>
+      </section>
+
+      <section class="coco-how" id="how-it-works">
+        <div class="coco-section-intro">
+          <p class="coco-kicker">How Lectio works</p>
+          <h2>One lecture. One record for the whole class.</h2>
+          <p>Classmates can contribute recordings of the same lecture. Lectio compares the recordings, selects one source to transcribe, and prepares notes and practice questions linked to the transcript.</p>
+        </div>
+        <div class="coco-how-steps">
+          <article>
+            <div class="coco-step-visual" aria-hidden="true"><svg viewBox="0 0 64 64"><path d="M23 31a10 10 0 1 0 0-20 10 10 0 0 0 0 20Z"/><path d="M6 51c1-9 8-14 17-14s16 5 17 14"/><path d="M45 13a9 9 0 1 1 0 18M43 39c8 0 13 4 15 12"/></svg></div>
+            <h3>Bring your class together</h3>
+            <p>Join with the invitation shared by your class representative. There is no separate account to create.</p>
+          </article>
+          <article>
+            <div class="coco-step-visual" aria-hidden="true"><svg viewBox="0 0 64 64"><rect x="24" y="8" width="16" height="31" rx="8"/><path d="M17 29v3a15 15 0 0 0 30 0v-3M32 47v9M23 56h18"/><path d="M11 26v11M53 26v11"/></svg></div>
+            <h3>Record or contribute</h3>
+            <p>Record in class or add a permitted audio file. Classmates can contribute other recordings and board photos to the same lecture.</p>
+          </article>
+          <article>
+            <div class="coco-step-visual" aria-hidden="true"><svg viewBox="0 0 64 64"><path d="M9 15h19a7 7 0 0 1 7 7v31a7 7 0 0 0-7-7H9zM55 15H36a7 7 0 0 0-7 7v31a7 7 0 0 1 7-7h19z"/><path d="M16 25h13M16 33h13M42 25h7M42 33h7"/></svg></div>
+            <h3>Check and study</h3>
+            <p>Follow notes back to the transcript, answer practice questions, and download a study pack to use offline.</p>
+          </article>
+        </div>
+      </section>
+
+      <section class="coco-feature-section" id="what-you-get">
+        <div class="coco-feature-image">
+          <img src="/assets/students-notes.jpg" alt="A university student writing notes during a lecture." loading="lazy" />
+        </div>
+        <div class="coco-feature-copy">
+          <p class="coco-kicker">Notes with a way back</p>
+          <h2>Every useful note should have a source.</h2>
+          <p>Open a note and jump to the transcript moment behind it. Follow a definition, revisit a worked step, or listen again to the lecturer's explanation.</p>
+          <button class="coco-inline-link" data-action="start-open">Try on web</button>
+        </div>
+      </section>
+
+      <section class="coco-shared-section">
+        <div class="coco-shared-copy">
+          <p class="coco-kicker">Made for the way classes happen</p>
+          <h2>One student may catch what another missed.</h2>
+          <p>A student near the front may capture the lecturer clearly. Someone else may photograph a board before it is erased. Lectio brings class contributions into one record and keeps the evidence close to the notes.</p>
+          <ul>
+            <li>Up to three recordings for each lecture</li>
+            <li>One selected recording is transcribed per process</li>
+            <li>Board photos are placed at the time they were taken</li>
+          </ul>
+        </div>
+        <figure class="coco-shared-image">
+          <img src="/assets/board-teaching.jpg" alt="A student works through an equation on a classroom board." loading="lazy" />
+        </figure>
+      </section>
+
+      <section class="coco-campus-section">
+        <figure>
+          <img src="/assets/unilag-lecture.jpg" alt="A lecture taking place in a University of Lagos auditorium." loading="lazy" />
+          <figcaption>University of Lagos lecture photograph. Original Communication Unit credit retained.</figcaption>
+        </figure>
+        <div>
+          <p class="coco-kicker">For the moments after class</p>
+          <h2>Keep the explanation close, even when the room is empty.</h2>
+          <p>Download a study pack with the published notes, transcript, practice questions and available media. Extract it and open the reader on a laptop, even without internet.</p>
+        </div>
+      </section>
+
+      <section class="coco-faq" id="questions">
+        <div class="coco-section-intro">
+          <p class="coco-kicker">Questions</p>
+          <h2>Before you start</h2>
+        </div>
+        <div class="coco-faq-list">
+          <details><summary>Do I need to create an account?</summary><p>No separate account is required. Join with the invitation shared by your class and provide the name your classmates will see.</p></details>
+          <details><summary>Can I record every lecture?</summary><p>Only when your lecturer and anyone clearly recorded have given permission. Lectio includes a consent reminder before recording or uploading.</p></details>
+          <details><summary>How many recordings can a lecture have?</summary><p>Each lecture accepts up to three recordings. Each recording can be up to three minutes and 20 MB.</p></details>
+          <details><summary>Does Lectio work without internet?</summary><p>AI processing requires an online class service. After a study pack is prepared and downloaded, its notes, transcript, included media and practice feedback can be opened offline on a laptop.</p></details>
+          <details><summary>Does Lectio transcribe every recording?</summary><p>No. Lectio compares the class recordings, selects one source, and transcribes that recording once for the shared lecture record. Students can ask for another recording to be processed.</p></details>
+        </div>
+      </section>
+
+      <section class="coco-bottom-cta">
+        <p class="coco-kicker">Your next lecture</p>
+        <h2>Keep more of what was said.</h2>
+        <button class="coco-try" data-action="start-open">Try on web</button>
+      </section>
+
+      <footer class="coco-footer">
+        <a class="coco-brand" href="#home" data-action="home" aria-label="Lectio home"><span>LECTI</span><svg viewBox="0 0 54 46" aria-hidden="true"><ellipse cx="27" cy="23" rx="23" ry="10" transform="rotate(-27 27 23)"/><ellipse cx="27" cy="23" rx="17" ry="7" transform="rotate(-27 27 23)"/><path d="M12 24h3l2-7 3 15 3-20 3 17 3-9 3 7 3-4 3 1"/></svg></a>
+        <p>One class record. Notes you can check.</p>
+        <button class="coco-inline-link" data-action="start-open">Try on web</button>
+      </footer>
+    </main>
+
+    <main id="workspace-view" class="workspace-view" hidden></main>
+
+    <div class="modal-backdrop" id="modal" hidden>
+      <section class="modal" role="dialog" aria-modal="true" aria-labelledby="modal-title">
+        <button class="modal-close" data-action="modal-close" aria-label="Close">×</button>
+        <p class="eyebrow" id="modal-eyebrow">GET STARTED</p>
+        <h2 id="modal-title">Try Lectio</h2>
+        <div id="modal-body"></div>
+      </section>
+    </div>
+    <div class="toast" id="toast" role="status" aria-live="polite"></div>
+  </div>
+  <script src="/lectio-config.js"></script>
+  <script type="module" src="/src/app.js"></script>
+</body>
+</html>
