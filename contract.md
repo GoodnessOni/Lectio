@@ -26,10 +26,10 @@ Full-length lectures are supported. There is no per-recording duration cap by de
 
 ## Core rules
 
-1. Same lecture is a manual grouping. A lecture belongs to one class (the course workspace). People add extra recordings to that lecture. The backend must not guess duplicates or merge lectures.
+1. Same lecture is a manual grouping. A lecture (also called a lesson) belongs to one subject, and a subject belongs to one class. People add extra recordings to that lecture. The backend must not guess duplicates or merge lectures.
 2. Rank first, transcribe once. The worker scores each recording with simple audio heuristics, chooses one (or uses a requested `recordingId`), then transcribes only that file, so we do not pay to transcribe every copy.
 3. Heuristics are a guide, not a guarantee. The UI must say ranking can be wrong, and that the student should listen and override if needed.
-4. Process is idempotent. A second Process call returns the existing job and does not start another transcription. To change the published recording or redo work, call Reprocess with an optional `recordingId`. There is no separate selection endpoint. A successful first process sets `revision` to 1. Later successful reprocess runs increment `revision` by 1 and replace transcript, notes, questions, cleanup, and published selection together, in one step.
+4. Process is idempotent. Process and Reprocess publish notes, so they need the `editor` or `owner` role. A second Process call returns the existing job and does not start another transcription. To change the published recording or redo work, call Reprocess with an optional `recordingId`. There is no separate selection endpoint. A successful first process sets `revision` to 1. Later successful reprocess runs increment `revision` by 1 and replace transcript, notes, questions, cleanup, and published selection together, in one step.
 5. While a job is running, uploads, photo adds, and new reprocess calls return `409` with `error.code` `lecture_processing`. Published artifacts do not change until a job succeeds. A failed reprocess keeps the previous successful revision as published.
 6. Cleanup is basic noise reduction, not lecturer-voice isolation. The original file is always kept. The UI can switch between original and cleaned audio.
 7. Notes and answers must point at real transcript segment ids. If a point cannot be supported, omit it or list it under `notes.unsupportedClaims`. Never invent a citation.
@@ -39,9 +39,11 @@ Full-length lectures are supported. There is no per-recording duration cap by de
 
 Shared shape. The canonical full example is `lecture.fixture.json`. Use these names exactly.
 
-Top-level fields: `id`, `classId`, `courseCode`, `title`, `lectureDate`, `status`, `revision`, `createdAt`, `updatedAt`, `error`, `job`, `recordings`, `selection`, `cleanup`, `transcript`, `notes`, `photos`, `questions`, `export`.
+Top-level fields: `id`, `classId`, `subjectId`, `subjectCode`, `subjectTitle`, `courseCode` (same as `subjectCode`, kept for older clients), `viewer`, `title`, `lectureDate`, `status`, `revision`, `createdAt`, `updatedAt`, `error`, `job`, `recordings`, `selection`, `cleanup`, `transcript`, `notes`, `photos`, `questions`, `export`.
 
 `status`: `draft` | `processing` | `ready` | `failed`.
+
+`viewer`: `{ "role": "owner" | "editor" | "member", "displayName": "string or null" }`. It is the caller's own role, so the screen can show or hide publish controls. The server still enforces the role.
 
 `revision` is `0` until the first successful process, then `1`, then `2`, and so on.
 
@@ -138,11 +140,29 @@ If a successful revision already exists and a later reprocess fails, keep `lectu
 
 Base URL is not deployed. Local example: `http://localhost:8000`. Until these routes are available, mock them or use the fixture.
 
-Access: send `X-Invite-Token` on every request after create or join, including media and export. Do not put the token in a query string or path. Share links use a URL fragment, for example `/join#token=...`. The frontend reads the fragment and copies it into the header. Tokens are unguessable random values. This is not production auth. There is no login. Classes are not listed publicly. There are no public raw upload paths.
+Access: after create or join, send the personal member token in `X-Member-Token` on every request, including media and export. A member token identifies one person in one class and carries that person's role. The class invitation (`X-Invite-Token`) is for joining, and is also accepted on its own for reading and recording as an unnamed member (see `LECTIO_LEGACY_INVITE_ROLE` below). Do not put either token in a query string or path. Share links use a URL fragment, for example `/join#token=...`. The frontend reads the fragment and uses it to join. Tokens are unguessable random values. There is no password login. Classes are not listed publicly. There are no public raw upload paths.
 
 CORS: allow only an explicit origin list (Vite dev origin, later the real site). That list is not configured yet.
 
 Do not log names, tokens, or file names to the browser console. Recordings are private to class members.
+
+### Roles
+
+Class > Subject > Lesson. A class is a group of students. A subject is one course in that class (code and title). A lesson is one lecture inside a subject.
+
+| Role | What the person can do |
+| --- | --- |
+| `member` | Join, read and study every lesson, create a lesson, record, upload recordings and photos, download the study pack. |
+| `editor` | Everything a member can do, plus publish and reprocess notes, add subjects, delete a lesson, see the member list and the invitation. |
+| `owner` | Everything an editor can do, plus change roles between `member` and `editor`, and delete the class. |
+
+The person who creates a class is its owner. Everyone who joins starts as a member. A caller who lacks the role gets `403` with `error.code` `forbidden` and `error.details` of `{ "requiredRole": "editor", "yourRole": "member" }`.
+
+`uploadedBy` on a recording is taken from the member token when one is sent. The form field is only used for requests that carry the invitation alone.
+
+Joining twice with the same name is refused with `409` `name_taken`, because a name that already has a personal token belongs to someone. A class that existed before roles were added keeps every lesson, moves them into one subject built from the class's own course code and title, and makes the first member the owner. Existing members have no personal token yet, so the first person to join again with an existing name claims it (`claimedExistingName` is `true` in that response).
+
+`LECTIO_LEGACY_INVITE_ROLE` (default `member`) sets the role of a request that carries only the invitation. Set it to `editor` or `owner` only while older clients are being replaced.
 
 ### Classes
 
@@ -150,17 +170,35 @@ Do not log names, tokens, or file names to the browser console. Recordings are p
 
 Request: `{ "courseCode": "MEE 301", "title": "Fluid Mechanics", "createdByDisplayName": "Goodness" }`
 
-Response `201`: `{ "class": { "id": "cls_4Hk9Pz", "courseCode": "MEE 301", "title": "Fluid Mechanics", "inviteToken": "tok_...", "createdAt": "2026-11-10T10:00:00Z" } }`
+Response `201`: `{ "class": { "id": "cls_4Hk9Pz", "courseCode": "MEE 301", "title": "Fluid Mechanics", "inviteToken": "tok_...", "createdAt": "2026-11-10T10:00:00Z" }, "member": { "displayName": "Goodness", "role": "owner", "memberToken": "mem_..." }, "subject": { "id": "sub_...", "classId", "code": "MEE 301", "title": "Fluid Mechanics", "createdAt", "lessonCount": 0 } }`
+
+The first subject is built from `courseCode` and `title`. Save `memberToken`. It is shown once.
 
 `POST /v1/classes/join`
 
 Request: `{ "inviteToken": "tok_...", "displayName": "David" }`
 
-Response `200`: `{ "class": { "id", "courseCode", "title" }, "member": { "displayName": "David" } }`
+Response `200`: `{ "class": { "id", "courseCode", "title" }, "member": { "displayName": "David", "role": "member", "memberToken": "mem_...", "claimedExistingName": false } }`
 
 `GET /v1/classes/{classId}`
 
-Response `200`: `{ "class": { "id", "courseCode", "title", "inviteToken" }, "lectures": [{ "id", "title", "lectureDate", "status", "revision", "updatedAt" }] }`
+Response `200`: `{ "class": { "id", "courseCode", "title", "inviteToken", "createdAt" }, "me": { "role", "displayName" }, "subjects": [{ "id", "classId", "code", "title", "createdAt", "lessonCount" }], "lectures": [{ "id", "title", "lectureDate", "status", "revision", "updatedAt", "subjectId" }] }`
+
+`inviteToken` is `null` for a member. Editors and the owner receive it.
+
+`GET /v1/classes/{classId}/members` (editor or owner)
+
+Response `200`: `{ "members": [{ "displayName", "role", "joinedAt", "claimed" }] }`. Tokens are never listed.
+
+`PUT /v1/classes/{classId}/members` (owner)
+
+Request: `{ "displayName": "David", "role": "editor" }`. `role` is `member` or `editor`. The owner's role cannot be changed. Response `200`: `{ "member": { ... } }`.
+
+`POST /v1/classes/{classId}/subjects` (editor or owner)
+
+Request: `{ "code": "MEE 305", "title": "Thermodynamics" }`. Response `201`: `{ "subject": { ... } }`.
+
+`DELETE /v1/classes/{classId}` (owner) removes the class, its subjects, lessons and media. Response `204`.
 
 No endpoint lists all classes.
 
@@ -168,7 +206,7 @@ No endpoint lists all classes.
 
 `POST /v1/classes/{classId}/lectures`
 
-Request: `{ "title": "Week 3: Bernoulli's Equation", "lectureDate": "2026-11-09" }`
+Request: `{ "title": "Week 3: Bernoulli's Equation", "lectureDate": "2026-11-09", "subjectId": "sub_..." }`. `subjectId` is optional and defaults to the class's first subject. Any member can create a lesson.
 
 Response `201`: `{ "lecture": { ...Lecture, status "draft", revision 0, job null, empty arrays, selection null } }`
 
@@ -266,7 +304,7 @@ Current target for offline use: extract the zip and open `index.html` in a lapto
 ## Frontend screens (mobile-first)
 
 1. Landing. Use the two-sentence product intro above. Buttons: Create class, Join class. Join accepts a pasted token or a `#token=` fragment link.
-2. Class workspace. Course name, lecture list with status, Create lecture, Copy invite link (the link uses a `#token=` fragment). Empty state: "No lectures yet. Create one and upload a recording."
+2. Class workspace. Class name, subjects with their lessons and status, Create lesson, Add subject (editor), People and roles (editor, owner), Copy invite link (editor, owner; the link uses a `#token=` fragment). Members see a plain note that only editors publish. Empty state: "No lessons yet. Create one and upload a recording."
 3. Lecture capture, upload, and compare. Before any record or upload, a required checkbox: "I have permission from the lecturer and anyone clearly recorded to use this audio and these photos for this class demo." Leave Record and Upload disabled until it is checked. This is a UI consent step, not legal clearance. We do not claim it is. Offer Record and Upload. Record must be started by a user click. It needs a secure context (HTTPS or localhost) and microphone permission. Use `MediaRecorder` with a MIME type the browser actually reports as supported, preferring `audio/mp4` when `MediaRecorder.isTypeSupported` says so, otherwise `audio/webm` or `audio/ogg`. If Record is not available (no API, no permission, insecure page, or no supported MIME), hide or disable it and say to use Upload instead. Check size and duration before send. Upload up to 3 recordings and optional board photos (each photo needs a timestamp in seconds or mm:ss). Start Process. Poll `GET .../job` and stop only when `job.status` is `succeeded` or `failed`. Refresh `GET .../lectures/{id}` to show `job.stage`, quality cards, flags, and the short reason. Highlight the published pick, and show a pending pick separately if `pendingRecordingId` is set. A student may choose another recording and confirm Reprocess (`{ "recordingId" }`). If flags include `possibly_incomplete` or `suspect`, warn them to listen first. Disable upload, record, and reprocess while `job.status` is `queued` or `running`.
 4. Notes and quiz. Play published selected audio (toggle original and cleaned when both exist) using blob object URLs from `GET /v1/media/{assetId}`. Revoke those URLs when leaving the screen. Each note section has a source control. Tapping it seeks the audio and highlights the segment text. Photos appear near their timestamp and are tappable to jump there (also via blob URLs). Quiz: choose an answer, then show precomputed correct or incorrect feedback and the explanation. A source control jumps to the segment. Do not fetch new AI text here. If a reprocess is running or has failed, keep showing the published revision and say so clearly.
 5. Offline download. Enable the button when `export.available` is true. Fetch the zip with the invite-token header and save the blob. Tell the student to extract the zip and open `index.html` in a laptop browser. Do not promise phone opening until that is tested.
@@ -293,6 +331,7 @@ Also mock locally (not API): `draft` with one unranked recording; `processing` a
 
 ## Changelog
 
+- 2026-11-28: Class > Subject > Lesson, and roles. Added `owner`, `editor` and `member`, personal member tokens (`X-Member-Token`), `subjects`, `GET/PUT .../members`, `POST .../subjects`, `viewer` on the lecture, and `403 forbidden` and `409 name_taken`. Only editors and the owner publish (Process, Reprocess). Existing classes migrate in place with no lost lectures. The invitation alone now means an unnamed member (configurable with `LECTIO_LEGACY_INVITE_ROLE`).
 - 2026-11-28: Full-length lectures. The 3-minute cap is removed (duration cap is now optional and off by default). Audio size cap raised from 20 MB to 150 MB. Photo size cap stays 20 MB. Chunked, resumable upload routes added. Long recordings are transcribed in pieces and summarised in windows. Cleaned audio for recordings over 15 minutes is AAC (`audio/mp4`) instead of WAV. Routes and fields from v0.1 are unchanged.
 - 2026-11-10: Documentation wording updated so the contract describes the product and API, not a competition or personal assignment. API names, routes, and behavior are unchanged.
 - 2026-11-10, later the same day: v0.1 updated. Media endpoint and blob object URLs. Embedded offline manifest (no file:// fetch). Reprocess with optional `recordingId` replaces a separate selection route. Pending vs published selection. Polling stops on `job.status`. In-browser MediaRecorder plus upload fallback, with WebM and Ogg accepted. Offline viewer assets are delivered by the frontend and packaged by the backend.
