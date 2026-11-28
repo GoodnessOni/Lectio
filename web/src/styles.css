@@ -1836,3 +1836,20 @@ select.input { appearance: auto; }
   .review-segment .marker-tag, .review-segment .inline-link { grid-column: 2; justify-self: start; }
   .review-decision { padding: 18px; }
 }
+
+/* Note flags and the newer-version notice. */
+.note-flag { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 14px; margin-top: 10px; }
+.flag-button { min-height: var(--tap); }
+.flag-count { display: inline-flex; align-items: center; min-height: 26px; padding: 1px 10px; border-radius: 999px; background: #fbf1d4; border: 1px solid var(--gold-deep); color: #5c3f00; font-size: var(--fs-xs); font-weight: 700; }
+.flag-status { color: var(--muted); font-size: var(--fs-sm); }
+.flag-panel { margin: 0 0 30px; padding: 20px 22px; border: 1px solid var(--line-strong); border-left: 4px solid var(--gold-deep); border-radius: 10px; background: var(--white); }
+.flag-panel h2 { margin: 0 0 12px; font-size: 22px; }
+.flag-list { list-style: none; margin: 0; padding: 0; display: grid; gap: 18px; }
+.flag-item { border-top: 1px solid var(--line); padding-top: 14px; }
+.flag-head { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 12px; }
+.flag-meta { margin: 4px 0; color: var(--muted); font-size: var(--fs-sm); }
+.flag-comment { margin: 6px 0 10px; font-size: var(--fs-base); line-height: 1.6; }
+.flag-target { margin: 0 0 12px; font-weight: 700; font-size: var(--fs-base); }
+.update-banner { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 12px 20px; margin: 0 0 24px; padding: 14px 18px; border: 2px solid var(--gold-deep); border-radius: 10px; background: #fbf1d4; color: #3d2a00; font-size: var(--fs-base); line-height: 1.5; }
+.update-banner .button { flex: 0 0 auto; }
+@media (max-width: 420px) { .update-banner .button { width: 100%; } }

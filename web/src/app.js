@@ -19,6 +19,10 @@ const state = {
   members: [],
   lessonSubjectId: '',
   review: null,
+  flags: [],
+  flagTarget: null,
+  newerRevision: 0,
+  versionTimer: null,
   reviewLoading: false,
   reviewShown: 120,
   confirmDiscard: false,
@@ -294,7 +298,7 @@ function renderWorkspaceShell(content) {
       </nav>
       <div class="rail-bottom"><div class="rail-access"><b>${isApiMode() ? 'Class connected' : 'Connection unavailable'}</b>${isApiMode() ? 'Your access to this class is saved on this device.' : 'Reconnect the shared Lectio service before recording or uploading.'}</div><button class="rail-setup-link" data-action="view" data-view="settings">Connection details</button></div>
     </div>
-    <section class="workspace-main">${content}</section>
+    <section class="workspace-main">${renderUpdateBanner()}${content}</section>
     ${renderAudioDock()}
   `;
 }
@@ -424,6 +428,124 @@ async function changeRole(name, role, select) {
     if (select && previous) select.value = previous;
   }
 }
+const FLAG_REASONS = { wrong:'The note is wrong', unclear:'The note is unclear', missing_source:'The source does not support it', other:'Something else' };
+const FLAG_OUTCOMES = { kept:'Kept as it is', will_reprocess:'To be fixed in a new version', replaced:'Replaced by a newer version' };
+function myFlagFor(noteId) {
+  return (state.lecture?.flags?.mine || []).filter((flag) => flag.noteId === noteId).sort((a, b) => (a.status === 'open' ? -1 : 1) - (b.status === 'open' ? -1 : 1))[0] || null;
+}
+function renderNoteFlag(note) {
+  if (!state.lecture?.revision || !isApiMode()) return '';
+  const mine = myFlagFor(note.id);
+  const openCount = canPublish() ? (state.lecture.flags?.byNote?.[note.id] || 0) : 0;
+  const badge = openCount ? `<span class="flag-count">${openCount} open ${openCount === 1 ? 'flag' : 'flags'}</span>` : '';
+  let status = '';
+  if (mine?.status === 'open') status = `<span class="flag-status">You flagged this note. An editor has not replied yet.</span>`;
+  else if (mine?.status === 'resolved') status = `<span class="flag-status">Your flag was closed: ${esc((FLAG_OUTCOMES[mine.outcome] || 'closed').toLowerCase())}.</span>`;
+  const action = mine?.status === 'open' ? '' : `<button class="inline-link flag-button" type="button" data-action="flag-open" data-note="${esc(note.id)}">Flag this note<span class="sr-only">: ${esc(note.heading)}</span></button>`;
+  return `<div class="note-flag">${action}${badge}${status}</div>`;
+}
+async function loadFlags() {
+  if (!isApiMode() || !state.lecture || !canPublish() || !state.lecture.revision) { state.flags = []; return; }
+  try {
+    const data = await apiRequest(`/v1/lectures/${encodeURIComponent(state.lecture.id)}/flags?status=open`);
+    state.flags = data.flags || [];
+    if (state.view === 'notes') render();
+  } catch (error) { toast(error.message); }
+}
+function renderFlagPanel() {
+  if (!canPublish() || !state.lecture?.revision) return '';
+  const rows = state.flags.map((flag) => `<li class="flag-item">
+      <div class="flag-head"><strong>${esc(flag.noteHeading || 'A note')}</strong><span class="marker-tag">${esc(FLAG_REASONS[flag.reason] || flag.reason)}</span></div>
+      <p class="flag-meta">${esc(flag.createdBy)} flagged this on ${formatDate(String(flag.createdAt || '').slice(0, 10))}, on revision ${esc(flag.revision)}.</p>
+      ${flag.comment ? `<p class="flag-comment">${esc(flag.comment)}</p>` : '<p class="flag-meta">No comment was added.</p>'}
+      <label class="marker-field"><span class="field-label">Reply (optional)</span><input class="input" id="flag-note-${esc(flag.id)}" maxlength="280" placeholder="For example: checked against the recording at 12:40" /></label>
+      <div class="record-row">
+        <button class="button button-quiet button-small" type="button" data-action="flag-resolve" data-flag-id="${esc(flag.id)}" data-outcome="kept">Close: the note is correct<span class="sr-only"> (${esc(flag.noteHeading || 'note')})</span></button>
+        <button class="button button-quiet button-small" type="button" data-action="flag-resolve" data-flag-id="${esc(flag.id)}" data-outcome="will_reprocess">Close: I will process this lesson again<span class="sr-only"> (${esc(flag.noteHeading || 'note')})</span></button>
+      </div>
+    </li>`).join('');
+  const open = state.flags.length;
+  return `<section class="flag-panel" aria-labelledby="flag-panel-heading">
+    <h2 id="flag-panel-heading" tabindex="-1">Flags from the class (${open} open)</h2>
+    ${open ? `<ul class="flag-list">${rows}</ul>` : '<p class="microcopy">Nobody has flagged a note in this version. Classmates can flag a note that looks wrong or unclear, and it appears here.</p>'}
+    <p class="microcopy" id="flag-status" role="status" aria-live="polite"></p>
+  </section>`;
+}
+async function createFlag() {
+  const target = state.flagTarget;
+  if (!target) return;
+  const reason = $('#flag-reason').value;
+  const comment = $('#flag-comment').value.trim();
+  try {
+    const data = await apiRequest(`/v1/lectures/${encodeURIComponent(state.lecture.id)}/flags`, { method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({ noteId:target.id, reason, comment }) });
+    const mine = state.lecture.flags?.mine || [];
+    state.lecture.flags = { ...(state.lecture.flags || { open:null, byNote:{} }), mine:[{ id:data.flag.id, noteId:data.flag.noteId, status:'open', reason:data.flag.reason, outcome:null }, ...mine] };
+    if (canPublish()) { await loadFlags(); const by = { ...(state.lecture.flags.byNote || {}) }; by[target.id] = (by[target.id] || 0) + 1; state.lecture.flags.byNote = by; state.lecture.flags.open = (state.lecture.flags.open || 0) + 1; }
+    state.flagTarget = null;
+    closeModal();
+    render();
+    toast('Thank you. An editor will see your flag.');
+  } catch (error) { showInlineError(error.message); }
+}
+async function resolveFlag(flagId, outcome) {
+  const note = $(`#flag-note-${flagId}`)?.value.trim() || '';
+  try {
+    await apiRequest(`/v1/lectures/${encodeURIComponent(state.lecture.id)}/flags/${encodeURIComponent(flagId)}/resolve`, { method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({ outcome, note }) });
+    const closed = state.flags.find((flag) => flag.id === flagId);
+    state.flags = state.flags.filter((flag) => flag.id !== flagId);
+    if (closed && state.lecture.flags) {
+      const by = { ...(state.lecture.flags.byNote || {}) };
+      by[closed.noteId] = Math.max(0, (by[closed.noteId] || 1) - 1);
+      if (!by[closed.noteId]) delete by[closed.noteId];
+      state.lecture.flags = { ...state.lecture.flags, byNote:by, open:Math.max(0, (state.lecture.flags.open || 1) - 1) };
+    }
+    state.focusSelector = '#flag-panel-heading';
+    render();
+    const status = $('#flag-status'); if (status) status.textContent = 'Flag closed.';
+  } catch (error) {
+    const status = $('#flag-status'); if (status) status.textContent = error.message;
+  }
+}
+// A reader who keeps a lesson open is told when an editor publishes a newer version.
+async function checkForNewerVersion() {
+  if (!isApiMode() || !state.lecture?.id || document.hidden || state.view === 'landing') return;
+  try {
+    const response = await fetch(`${apiBase()}/v1/lectures/${encodeURIComponent(state.lecture.id)}/version`, { cache:'no-store' });
+    if (!response.ok) return;
+    const latest = await response.json();
+    const newer = Number(latest.revision) > Number(state.lecture.revision || 0) ? Number(latest.revision) : 0;
+    if (newer !== state.newerRevision) {
+      state.newerRevision = newer;
+      render();
+      const live = $('#version-live');
+      if (live) live.textContent = newer ? `A newer version of these notes is available, revision ${newer}.` : '';
+    }
+  } catch { /* Offline or unreachable: say nothing, the notes on screen are still valid. */ }
+}
+async function loadNewerVersion() {
+  const fresh = await apiRequest(`/v1/lectures/${encodeURIComponent(state.lecture.id)}`);
+  releaseMediaUrls();
+  state.lecture = fresh.lecture;
+  state.newerRevision = 0;
+  state.audioObjectUrl = null;
+  state.focusSelector = '#workspace-view h1';
+  await loadFlags();
+  render();
+  toast(`You are now reading revision ${state.lecture.revision}.`);
+  const live = $('#version-live'); if (live) live.textContent = '';
+}
+function startVersionWatch() {
+  if (state.versionTimer) return;
+  state.versionTimer = setInterval(checkForNewerVersion, 60000);
+  document.addEventListener('visibilitychange', () => { if (!document.hidden) checkForNewerVersion(); });
+  window.addEventListener('online', checkForNewerVersion);
+}
+function renderUpdateBanner() {
+  const lessonViews = ['notes', 'capture', 'quiz', 'offline'];
+  if (!state.newerRevision || !lessonViews.includes(state.view)) return '';
+  return `<div class="update-banner"><div><strong>A newer version of these notes is available.</strong> You are reading revision ${esc(state.lecture.revision || 0)}. Revision ${esc(state.newerRevision)} has been published.</div><button class="button button-gold button-small" type="button" data-action="load-newer">Load the new version</button></div>`;
+}
+
 const MARKER_REASONS = {
   low_confidence: 'The transcription was not confident about this passage.',
   no_speech: 'This passage may not contain clear speech.',
@@ -721,7 +843,7 @@ function renderEvidenceTimeline() {
         return source ? `<button class="source-button" type="button" data-action="source" data-segment="${esc(id)}" >Listen at ${formatTime(source.startSec)}<span class="sr-only"> to the supporting source for this note</span></button>` : '';
       }).join('');
       const steps = Array.isArray(note.steps) && note.steps.length ? `<ol>${note.steps.map((step) => `<li>${esc(step)}</li>`).join('')}</ol>` : '';
-      return `<section class="timeline-note"><h2>${esc(note.heading)}</h2><p>${esc(note.body)}</p>${steps}<div class="timeline-note-sources">${sourceButtons}</div></section>`;
+      return `<section class="timeline-note"><h2>${esc(note.heading)}</h2><p>${esc(note.body)}</p>${steps}<div class="timeline-note-sources">${sourceButtons}</div>${renderNoteFlag(note)}</section>`;
     }).join('');
 
     const photoHtml = moment.photos.map((photo) => {
@@ -762,6 +884,7 @@ function renderNotes() {
     : '';
   return `${renderWorkspaceHeader(esc(state.lecture.title), `${revision}${state.lecture.publishedBy ? `, by ${esc(state.lecture.publishedBy)}` : ''}.`, status)}
     ${processingNotice}${pendingNotice}${markerNotice}
+    ${renderFlagPanel()}
     ${renderEvidenceTimeline()}
     ${(state.lecture.notes?.unsupportedClaims || []).length ? `<div class="warning-line" style="margin-top:22px">Some claims could not be supported by the source: ${state.lecture.notes.unsupportedClaims.map(esc).join('; ')}</div>` : ''}`;
 }
@@ -787,7 +910,7 @@ function renderOffline() {
         <div class="offline-list"><div><span>Notes and worked steps</span><span>Included</span></div><div><span>Transcript and source timestamps</span><span>Included</span></div><div><span>Practice questions and answer feedback</span><span>Included</span></div><div><span>Original and cleaned audio</span><span>${audioPresent ? 'Local file available' : 'Not supplied'}</span></div><div><span>Board photos</span><span>${state.extraPhotos.length ? 'Local photo available' : 'Not supplied'}</span></div></div>
         <button class="button button-gold" data-action="download-pack" ${canExport ? '' : 'disabled'}>Download study pack</button>
       </div>
-      <aside class="offline-warning"><b class="offline-warning-title">How to open it</b>Download the ZIP, extract it, then open <code>index.html</code> in a laptop browser. The reader embeds its manifest and does not fetch it from <code>file://</code>. The contract does not guarantee that opening an extracted ZIP directly on a phone will work in every browser.<br/><br/>You can inspect these notes, transcript and practice questions without a network connection. A class export will also include its available source audio and board photos.</aside>
+      <aside class="offline-warning"><b class="offline-warning-title">Staying up to date</b>The pack you download is revision ${esc(state.lecture.revision || 0)}${state.lecture.publishedAt ? `, published ${formatDate(String(state.lecture.publishedAt).slice(0, 10))}` : ''}. When you open it with an internet connection it checks whether a newer version exists and tells you. Without a connection it still opens, and says it could not check.<br><br><b class="offline-warning-title">How to open it</b>Download the ZIP, extract it, then open <code>index.html</code> in a laptop browser. The reader embeds its manifest and does not fetch it from <code>file://</code>. The contract does not guarantee that opening an extracted ZIP directly on a phone will work in every browser.<br/><br/>You can inspect these notes, transcript and practice questions without a network connection. A class export will also include its available source audio and board photos.</aside>
     </div>`;
 }
 function renderSettings() {
@@ -869,6 +992,11 @@ function showModal(kind) {
       ? `<label><span class="field-label">Subject</span><select class="input" id="lecture-subject">${state.subjects.map((subject) => `<option value="${esc(subject.id)}" ${subject.id === wanted ? 'selected' : ''}>${esc(subject.code)}${subject.title ? ` ${esc(subject.title)}` : ''}</option>`).join('')}</select></label>`
       : '';
     body.innerHTML = `<form class="modal-form" id="lecture-form"><label><span class="field-label">Lesson title</span><input class="input" id="lecture-title" required placeholder="Enter the lesson title" maxlength="120"/></label>${picker}<label><span class="field-label">Lecture date</span><input class="input" id="lecture-date" type="date" required value="${new Date().toISOString().slice(0,10)}"/></label><button class="button button-gold" type="submit">Create lesson <span>↗</span></button></form><p class="modal-foot">Anyone in the class can add a lesson. Same-lesson recordings are grouped manually. Lectio will not guess duplicates or merge lectures.</p>`;
+  } else if (kind === 'flag') {
+    title.textContent = 'Flag this note';
+    eyebrow.textContent = 'TELL AN EDITOR';
+    const target = state.flagTarget;
+    body.innerHTML = `<form class="modal-form" id="flag-form"><p class="flag-target">${esc(target?.heading || '')}</p><label><span class="field-label">What is the problem?</span><select class="input" id="flag-reason">${Object.entries(FLAG_REASONS).map(([value, label]) => `<option value="${value}">${esc(label)}</option>`).join('')}</select></label><label><span class="field-label">Details (optional)</span><textarea class="input" id="flag-comment" rows="3" maxlength="500" placeholder="For example: the value at 12:40 sounds like 300, not 30"></textarea></label><button class="button button-gold" type="submit">Send flag <span>↗</span></button></form><p class="modal-foot">Editors and the owner see your flag, with your name. The note stays as it is until an editor publishes a new version.</p>`;
   } else if (kind === 'subject') {
     title.textContent = 'Add a subject';
     eyebrow.textContent = 'NEW SUBJECT';
@@ -1647,9 +1775,15 @@ document.addEventListener('click', async (event) => {
     else if (action === 'join-open') showModal('join');
     else if (action === 'create-open') showModal('create');
     else if (action === 'modal-close') closeModal();
-    else if (action === 'view') { setView(actionNode.dataset.view); if (state.view === 'people') await loadMembers(); if (state.view === 'review') await loadReview(); }
+    else if (action === 'view') { setView(actionNode.dataset.view); if (state.view === 'people') await loadMembers(); if (state.view === 'review') await loadReview(); if (state.view === 'notes') await loadFlags(); }
     else if (action === 'lecture-create') { state.lessonSubjectId = actionNode.dataset.subjectId || ''; showModal('lecture'); }
     else if (action === 'subject-create') showModal('subject');
+    else if (action === 'flag-open') {
+      const note = (state.lecture.notes?.sections || []).find((item) => item.id === actionNode.dataset.note);
+      if (note) { state.flagTarget = note; showModal('flag'); }
+    }
+    else if (action === 'flag-resolve') await resolveFlag(actionNode.dataset.flagId, actionNode.dataset.outcome);
+    else if (action === 'load-newer') await loadNewerVersion();
     else if (action === 'marker-add') addMarker(actionNode.dataset.segment);
     else if (action === 'marker-remove') removeMarker(actionNode.dataset.markerId);
     else if (action === 'review-publish') await publishReview();
@@ -1662,7 +1796,7 @@ document.addEventListener('click', async (event) => {
       state.selectedRecordingId = state.lecture?.selection?.recordingId || null;
       state.answers = {};
       if (canPublish() && state.lecture?.review?.available && !state.lecture.revision) { await loadReview(); setView('review'); }
-      else setView(state.lecture?.status === 'ready' ? 'notes' : 'capture');
+      else { state.newerRevision = 0; await loadFlags(); setView(state.lecture?.status === 'ready' ? 'notes' : 'capture'); }
     }
     else if (action === 'copy-invite') copyInvite();
     else if (action === 'refresh-lecture') await refreshLectureStatus();
@@ -1690,6 +1824,7 @@ document.addEventListener('submit', async (event) => {
   if (event.target.id === 'join-form') { event.preventDefault(); await joinClass(); }
   if (event.target.id === 'lecture-form') { event.preventDefault(); await createLecture(); }
   if (event.target.id === 'subject-form') { event.preventDefault(); await createSubject(); }
+  if (event.target.id === 'flag-form') { event.preventDefault(); await createFlag(); }
 });
 document.addEventListener('change', async (event) => {
   if (event.target.id === 'audio-upload') {
@@ -1745,5 +1880,6 @@ if (!matchMedia('(prefers-reduced-motion: reduce)').matches) {
   }, { passive:true });
 }
 render();
+startVersionWatch();
 initHeroVideoCarousel();
 if (!initialToken) restoreSavedClass();
