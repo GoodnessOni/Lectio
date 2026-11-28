@@ -397,7 +397,116 @@ def publish_success(
         "UPDATE recordings SET selected = 1, selection_reason = ? WHERE id = ?",
         (selection_reason, selected_recording_id),
     )
+    close_flags_for_new_version(db, lecture["id"], job["revision"], published_by)
     update_job(db, job["id"], status="succeeded", stage="done", error=None)
+
+
+FLAG_REASONS = ("wrong", "unclear", "missing_source", "other")
+FLAG_OUTCOMES = ("kept", "will_reprocess")
+MAX_OPEN_FLAGS_PER_MEMBER = 20
+
+
+def create_flag(
+    db: Database, lecture: dict, note: dict, created_by: str, reason: str, comment: str
+) -> dict:
+    flag_id = new_id("flg")
+    db.execute(
+        "INSERT INTO flags(id, lecture_id, class_id, note_id, note_heading, revision, created_by, reason, "
+        "comment, status, created_at) VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+        (flag_id, lecture["id"], lecture["class_id"], note["id"], note.get("heading"),
+         lecture["revision"], created_by, reason, comment, "open", utc_now()),
+    )
+    return flag_by_id(db, flag_id)  # type: ignore[return-value]
+
+
+def flag_by_id(db: Database, flag_id: str) -> dict | None:
+    row = db.execute("SELECT * FROM flags WHERE id = ?", (flag_id,)).fetchone()
+    return dict(row) if row else None
+
+
+def flags_for_lecture(
+    db: Database, lecture_id: str, status: str | None = None, created_by: str | None = None
+) -> list[dict]:
+    sql = "SELECT * FROM flags WHERE lecture_id = ?"
+    params: list = [lecture_id]
+    if status in ("open", "resolved"):
+        sql += " AND status = ?"
+        params.append(status)
+    if created_by is not None:
+        sql += " AND created_by = ?"
+        params.append(created_by)
+    sql += " ORDER BY created_at DESC, rowid DESC"
+    return [dict(r) for r in db.execute(sql, params).fetchall()]
+
+
+def open_flag_exists(db: Database, lecture_id: str, note_id: str, created_by: str) -> bool:
+    row = db.execute(
+        "SELECT 1 FROM flags WHERE lecture_id = ? AND note_id = ? AND created_by = ? AND status = 'open'",
+        (lecture_id, note_id, created_by),
+    ).fetchone()
+    return row is not None
+
+
+def count_open_flags_by(db: Database, lecture_id: str, created_by: str) -> int:
+    row = db.execute(
+        "SELECT COUNT(*) AS n FROM flags WHERE lecture_id = ? AND created_by = ? AND status = 'open'",
+        (lecture_id, created_by),
+    ).fetchone()
+    return int(row["n"])
+
+
+def resolve_flag(db: Database, flag_id: str, outcome: str, note: str, resolved_by: str | None) -> dict:
+    db.execute(
+        "UPDATE flags SET status = 'resolved', outcome = ?, resolution_note = ?, resolved_by = ?, resolved_at = ? "
+        "WHERE id = ?",
+        (outcome, note, resolved_by, utc_now(), flag_id),
+    )
+    return flag_by_id(db, flag_id)  # type: ignore[return-value]
+
+
+def close_flags_for_new_version(db: Database, lecture_id: str, revision: int, resolved_by: str | None) -> None:
+    """Notes are regenerated on every published version, so open flags on older text are closed."""
+    db.execute(
+        "UPDATE flags SET status = 'resolved', outcome = 'replaced', resolved_by = ?, resolved_at = ?, "
+        "resolution_note = ? WHERE lecture_id = ? AND status = 'open' AND revision < ?",
+        (resolved_by, utc_now(), f"Replaced by revision {revision}.", lecture_id, revision),
+    )
+
+
+def serialize_flag(flag: dict) -> dict:
+    return {
+        "id": flag["id"],
+        "lectureId": flag["lecture_id"],
+        "noteId": flag["note_id"],
+        "noteHeading": flag.get("note_heading"),
+        "revision": flag["revision"],
+        "createdBy": flag["created_by"],
+        "reason": flag["reason"],
+        "comment": flag.get("comment") or "",
+        "status": flag["status"],
+        "outcome": flag.get("outcome"),
+        "resolvedBy": flag.get("resolved_by"),
+        "resolvedAt": flag.get("resolved_at"),
+        "resolutionNote": flag.get("resolution_note") or "",
+        "createdAt": flag["created_at"],
+    }
+
+
+def flag_summary(db: Database, lecture_id: str, *, editor: bool, member_name: str | None) -> dict:
+    open_rows = flags_for_lecture(db, lecture_id, status="open")
+    by_note: dict[str, int] = {}
+    for row in open_rows:
+        by_note[row["note_id"]] = by_note.get(row["note_id"], 0) + 1
+    own_name = member_name or "Class member"
+    mine = [
+        {"id": r["id"], "noteId": r["note_id"], "status": r["status"], "reason": r["reason"], "outcome": r.get("outcome")}
+        for r in flags_for_lecture(db, lecture_id, created_by=own_name)
+    ]
+    return {
+        "open": len(open_rows) if editor else None,
+        "byNote": by_note if editor else {},
+        "mine": mine,
+    }
 
 
 def save_draft(db: Database, lecture: dict, job: dict, draft: dict) -> None:
@@ -458,6 +567,7 @@ def set_export_size(db: Database, lecture_id: str, size_bytes: int | None) -> No
 
 def delete_lecture(db: Database, media_dir, lecture_id: str) -> None:
     assets = db.execute("SELECT rel_path FROM assets WHERE lecture_id = ?", (lecture_id,)).fetchall()
+    db.execute("DELETE FROM flags WHERE lecture_id = ?", (lecture_id,))
     db.execute("DELETE FROM assets WHERE lecture_id = ?", (lecture_id,))
     db.execute("DELETE FROM recordings WHERE lecture_id = ?", (lecture_id,))
     db.execute("DELETE FROM photos WHERE lecture_id = ?", (lecture_id,))
@@ -554,6 +664,7 @@ def serialize_lecture(
     subject: dict | None = None,
     viewer: dict | None = None,
     include_review: bool = False,
+    flags: dict | None = None,
 ) -> dict:
     recs = recordings_for(db, lecture["id"])
     photos = photos_for(db, lecture["id"])
@@ -583,6 +694,7 @@ def serialize_lecture(
         "publishedAt": lecture.get("published_at"),
         "publishedBy": lecture.get("published_by"),
         "markers": loads(lecture.get("markers_json")) or [],
+        "flags": flags,
         "reviewPending": draft_for(lecture) is not None,
         "review": review_summary(draft_for(lecture)) if include_review else None,
         "title": lecture["title"],

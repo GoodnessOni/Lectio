@@ -258,6 +258,12 @@ def _lecture_payload(request: Request, lecture: dict, course_code: str) -> dict:
         subject=subject,
         viewer=_viewer(request),
         include_review=store.ROLE_RANK[_actor(request)["role"]] >= store.ROLE_RANK["editor"],
+        flags=store.flag_summary(
+            db,
+            lecture["id"],
+            editor=store.ROLE_RANK[_actor(request)["role"]] >= store.ROLE_RANK["editor"],
+            member_name=_actor(request)["name"],
+        ),
     )
 
 
@@ -969,6 +975,88 @@ def create_app(
             store.discard_draft(db, lecture_id)
         return Response(status_code=204)
 
+    # ---- note flags: members report a note, editors close the flag ----
+
+    def _published_note(lecture: dict, note_id: str) -> dict:
+        from .db import loads
+
+        notes = loads(lecture.get("notes_json")) or {}
+        for section in notes.get("sections") or []:
+            if section.get("id") == note_id:
+                return section
+        raise AppError(404, "note_not_found", "That note is not part of the published version.")
+
+    @app.post("/v1/lectures/{lecture_id}/flags", status_code=201)
+    async def create_flag(request: Request, lecture_id: str):
+        _cls, lecture = _require_lecture(request, lecture_id)
+        actor = _actor(request)
+        body = await _optional_json(request)
+        note_id = _clean_text(body.get("noteId"), "noteId", max_len=80)
+        reason = _clean_text(body.get("reason"), "reason", max_len=30)
+        if reason not in store.FLAG_REASONS:
+            raise AppError(400, "invalid_request", f"reason must be one of: {', '.join(store.FLAG_REASONS)}.")
+        comment = " ".join(str(body.get("comment") or "").split())[:500]
+        who = actor["name"] or "Class member"
+        with db.immediate():
+            lecture = store.lecture_by_id(db, lecture_id)
+            if (lecture["revision"] or 0) < 1:
+                raise AppError(409, "not_published", "Notes can be flagged once they are published.")
+            note = _published_note(lecture, note_id)
+            if store.open_flag_exists(db, lecture_id, note_id, who):
+                raise AppError(409, "already_flagged", "You have already flagged this note. An editor has not closed it yet.")
+            if store.count_open_flags_by(db, lecture_id, who) >= store.MAX_OPEN_FLAGS_PER_MEMBER:
+                raise AppError(429, "too_many_flags", "You have many open flags on this lesson. Wait for an editor to review them.")
+            flag = store.create_flag(db, lecture, note, who, reason, comment)
+        return {"flag": store.serialize_flag(flag)}
+
+    @app.get("/v1/lectures/{lecture_id}/flags")
+    def list_flags(request: Request, lecture_id: str, status: str = Query("open")):
+        _require_lecture(request, lecture_id)
+        actor = _actor(request)
+        if status not in {"open", "resolved", "all"}:
+            raise AppError(400, "invalid_request", "status must be open, resolved or all.")
+        editor = store.ROLE_RANK[actor["role"]] >= store.ROLE_RANK["editor"]
+        rows = store.flags_for_lecture(
+            db,
+            lecture_id,
+            status=None if status == "all" else status,
+            created_by=None if editor else (actor["name"] or "Class member"),
+        )
+        return {"flags": [store.serialize_flag(r) for r in rows]}
+
+    @app.post("/v1/lectures/{lecture_id}/flags/{flag_id}/resolve")
+    async def resolve_flag(request: Request, lecture_id: str, flag_id: str):
+        _require_lecture(request, lecture_id)
+        actor = _require_role(request, "editor", "close a flag")
+        body = await _optional_json(request)
+        outcome = _clean_text(body.get("outcome"), "outcome", max_len=30)
+        if outcome not in store.FLAG_OUTCOMES:
+            raise AppError(400, "invalid_request", f"outcome must be one of: {', '.join(store.FLAG_OUTCOMES)}.")
+        note = " ".join(str(body.get("note") or "").split())[:280]
+        with db.immediate():
+            flag = store.flag_by_id(db, flag_id)
+            if flag is None or flag["lecture_id"] != lecture_id:
+                raise AppError(404, "not_found", "Flag not found.")
+            if flag["status"] != "open":
+                raise AppError(409, "already_resolved", "This flag is already closed.")
+            flag = store.resolve_flag(db, flag_id, outcome, note, actor["name"])
+        return {"flag": store.serialize_flag(flag)}
+
+    @app.get("/v1/lectures/{lecture_id}/version")
+    def lecture_version(lecture_id: str):
+        """Public on purpose: only the revision number and publish time, behind an unguessable id.
+
+        A saved study pack calls this to learn whether a newer version exists. It can be opened
+        from a file on a phone or laptop, so any origin may read it, and no credentials are sent.
+        """
+        lecture = store.lecture_by_id(db, lecture_id)
+        if lecture is None:
+            raise AppError(404, "not_found", "Lecture not found.")
+        return JSONResponse(
+            {"lectureId": lecture_id, "revision": lecture["revision"] or 0, "publishedAt": lecture.get("published_at")},
+            headers={"Access-Control-Allow-Origin": "*", "Cache-Control": "no-store"},
+        )
+
     @app.get("/v1/lectures/{lecture_id}/job")
     def get_job(request: Request, lecture_id: str):
         _cls, lecture = _require_lecture(request, lecture_id)
@@ -988,6 +1076,7 @@ def create_app(
             cls["course_code"],
             settings.media_dir,
             settings.offline_reader_dir,
+            public_url=settings.public_url or str(request.base_url).rstrip("/"),
         )
         with db.immediate():
             store.set_export_size(db, lecture_id, len(data))

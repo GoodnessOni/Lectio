@@ -79,6 +79,8 @@ class Settings:
     # Role given to a request that carries only the class invitation (no personal member token).
     # member is the safe default. Set editor or owner only while older clients are being replaced.
     legacy_invite_role: str = "member"
+    # Public address of this service, written into study packs so they can check for a newer version.
+    public_url: str | None = None
 
     @property
     def db_path(self) -> Path:
@@ -131,4 +133,5 @@ def load_settings(data_dir: Path | None = None) -> Settings:
         upload_session_ttl_sec=_int_env("LECTIO_UPLOAD_SESSION_TTL_SEC", 24 * 3600),
         transcribe_chunk_sec=_int_env("LECTIO_TRANSCRIBE_CHUNK_SEC", 600),
         legacy_invite_role=_role_env("LECTIO_LEGACY_INVITE_ROLE", "member"),
+        public_url=(os.environ.get("LECTIO_PUBLIC_URL") or "").strip().rstrip("/") or None,
     )

@@ -10,6 +10,7 @@ from pathlib import Path
 from . import storage, store
 from .db import Database
 from .errors import AppError
+from .ids import utc_now
 from .sniff import extension_for_mime
 
 READER_FILES = (
@@ -73,6 +74,7 @@ def build_offline_lecture(
     lecture: dict,
     course_code: str,
     media_dir: Path,
+    public_url: str | None = None,
 ) -> dict:
     """Lecture object with relative media paths for the offline pack."""
     # export_available is about the API download, not used inside the pack.
@@ -103,6 +105,17 @@ def build_offline_lecture(
         photo["imageUrl"] = name
         photo_names[photo["id"]] = (name, src["asset_id"])
     packed["export"] = {"available": False, "sizeBytes": None, "downloadPath": None}
+    # Nothing about the person who downloaded the pack, or about drafts, goes into it.
+    packed["viewer"] = None
+    packed["review"] = None
+    packed["reviewPending"] = False
+    packed["flags"] = None
+    packed["pack"] = {
+        "revision": packed["revision"],
+        "publishedAt": packed.get("publishedAt"),
+        "builtAt": utc_now(),
+        "versionCheckUrl": f"{public_url}/v1/lectures/{lecture['id']}/version" if public_url else None,
+    }
     return {
         "lecture": packed,
         "original_name": original_name,
@@ -119,6 +132,7 @@ def build_zip(
     course_code: str,
     media_dir: Path,
     reader_dir: Path,
+    public_url: str | None = None,
 ) -> bytes:
     if lecture.get("revision", 0) < 1:
         raise AppError(409, "export_not_ready", "Export is available after a successful process.")
@@ -128,7 +142,7 @@ def build_zip(
             "offline_reader_not_configured",
             "The offline study pack is not ready yet. The offline reader files have not been added.",
         )
-    built = build_offline_lecture(db, lecture, course_code, media_dir)
+    built = build_offline_lecture(db, lecture, course_code, media_dir, public_url)
     escaped = escape_manifest_json(built["lecture"])
     html = (reader_dir / "index.html").read_text(encoding="utf-8")
     html = inject_manifest(html, escaped)

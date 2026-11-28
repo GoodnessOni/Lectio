@@ -8,7 +8,7 @@ import threading
 from pathlib import Path
 from typing import Any, Iterable
 
-SCHEMA_VERSION = 3
+SCHEMA_VERSION = 4
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS schema_migrations (
@@ -193,7 +193,20 @@ def _migrate_v3(conn: sqlite3.Connection) -> None:
     conn.execute("UPDATE lectures SET published_at = updated_at WHERE revision >= 1 AND published_at IS NULL")
 
 
-MIGRATIONS = [(2, _migrate_v2), (3, _migrate_v3)]
+def _migrate_v4(conn: sqlite3.Connection) -> None:
+    """Note flags: a member reports a published note, an editor closes the flag."""
+    conn.execute(
+        "CREATE TABLE IF NOT EXISTS flags ("
+        "id TEXT PRIMARY KEY, lecture_id TEXT NOT NULL, class_id TEXT NOT NULL, note_id TEXT NOT NULL, "
+        "note_heading TEXT, revision INTEGER NOT NULL, created_by TEXT NOT NULL, reason TEXT NOT NULL, "
+        "comment TEXT, status TEXT NOT NULL DEFAULT 'open', outcome TEXT, resolved_by TEXT, "
+        "resolved_at TEXT, resolution_note TEXT, created_at TEXT NOT NULL, "
+        "FOREIGN KEY (lecture_id) REFERENCES lectures(id) ON DELETE CASCADE)"
+    )
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_flags_lecture ON flags(lecture_id, status)")
+
+
+MIGRATIONS = [(2, _migrate_v2), (3, _migrate_v3), (4, _migrate_v4)]
 
 
 def _connect(path: Path) -> sqlite3.Connection:

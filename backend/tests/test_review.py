@@ -307,5 +307,7 @@ def test_a_version_2_database_gains_the_review_columns(tmp_path):
     assert row["revision"] == 2 and row["published_at"] == "2026-11-02T00:00:00Z"
     assert row["draft_json"] is None and row["markers_json"] is None
     assert "review" in {r["name"] for r in db.execute("PRAGMA table_info(jobs)").fetchall()}
-    assert db.execute("SELECT MAX(version) AS v FROM schema_migrations").fetchone()["v"] == 3
+    from app.db import SCHEMA_VERSION
+
+    assert db.execute("SELECT MAX(version) AS v FROM schema_migrations").fetchone()["v"] == SCHEMA_VERSION
     db.close()
