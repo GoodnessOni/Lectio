@@ -22,6 +22,11 @@ const state = {
   currentModal: null,
   recording: null,
   recordTimer: null,
+  recordElapsedTimer: null,
+  recordBytes: 0,
+  wakeLock: null,
+  uploading: false,
+  uploadStatus: '',
   recordStartedAt: null,
   audioObjectUrl: null,
   audioVariant: 'original',
@@ -91,9 +96,20 @@ async function apiMedia(assetId) {
   if (!response.ok) throw new Error('The source file could not be loaded. Check that you still have access to this class.');
   return URL.createObjectURL(await response.blob());
 }
+// Upload limits. The service is the authority; these checks only save a doomed upload.
+const MAX_AUDIO_BYTES = 150 * 1024 * 1024;
+const MAX_PHOTO_BYTES = 20 * 1024 * 1024;
+const CHUNKED_UPLOAD_FROM_BYTES = 8 * 1024 * 1024;
+// 32 kbps Opus or AAC is clear for speech and keeps a full lecture near 14 MB per hour.
+const RECORDING_BITS_PER_SECOND = 32000;
 function formatTime(seconds = 0) {
   const s = Math.max(0, Math.floor(Number(seconds) || 0));
-  return `${String(Math.floor(s / 60)).padStart(2,'0')}:${String(s % 60).padStart(2,'0')}`;
+  const mm = String(Math.floor((s % 3600) / 60)).padStart(2,'0');
+  const ss = String(s % 60).padStart(2,'0');
+  return s >= 3600 ? `${Math.floor(s / 3600)}:${mm}:${ss}` : `${String(Math.floor(s / 60)).padStart(2,'0')}:${ss}`;
+}
+function formatBytes(bytes) {
+  return bytes >= 1024 * 1024 ? `${(bytes / (1024 * 1024)).toFixed(bytes >= 100 * 1024 * 1024 ? 0 : 1)} MB` : `${Math.max(1, Math.round(bytes / 1024))} KB`;
 }
 function formatDate(dateString) {
   if (!dateString) return 'Date not set';
@@ -350,7 +366,7 @@ function renderCapture() {
   const errorHtml = currentError ? (currentError.code === 'backend_not_configured' ? `<div class="service-notice" role="alert"><strong>Recording cannot be processed yet.</strong><p>${esc(currentError.message)}</p><button class="inline-link" data-action="view" data-view="settings">Open connection details</button></div>` : currentError.code === 'connection_lost' ? `<div class="warning-line" role="alert"><strong>Connection interrupted.</strong><p>${esc(currentError.message)} The latest published notes have not been changed. Reconnect, then check the lecture status.</p><button class="inline-link" data-action="refresh-lecture">Check lecture status</button></div>` : `<div class="error-line" role="alert"><strong>Lectio couldn't complete that step.</strong><p>${esc(currentError.message || 'Please check the connection and try again.')}</p>${currentError.retryable ? ' <button class="inline-link" data-action="process">Try again</button>' : ''}</div>`) : '';
   return `${renderWorkspaceHeader('Record and compare', `${esc(state.lecture.title)}. ${formatDate(state.lecture.lectureDate)}`, `<span class="status-label ${statusClass(state.lecture.status)}">${esc(statusText())}</span>`)}
     ${accessNotice}
-    <div class="section-title"><div><h2>Contribute to this lecture</h2><p>Up to 3 audio recordings and 20 MB per file. Maximum duration: 3 minutes.</p></div></div>
+    <div class="section-title"><div><h2>Contribute to this lecture</h2><p>Up to 3 audio recordings per lecture, each up to 150 MB. That holds a full lecture of several hours. Long files upload in parts and can resume if your connection drops.</p></div></div>
     <div class="capture-layout">
       <div class="form-stack">
         <label class="consent-check"><input id="consent-check" type="checkbox" ${canContribute ? '' : 'disabled'} /><span>I have permission to share this recording and any clearly identifiable people or board photos with this class. <span class="required-note">Required before sharing.</span></span></label><p class="microcopy consent-legal-note">This reminder does not replace legal clearance. Follow your institution’s recording, privacy and consent rules.</p>
@@ -363,12 +379,13 @@ function renderCapture() {
           </div>
           <p class="microcopy" style="margin-top:9px">${!canContribute ? 'Join a class with an active Lectio connection to record or upload a lecture.' : recordAvailable ? 'Microphone recording is available in this secure browser context.' : 'Browser recording is unavailable here. Use Upload instead. Recording needs HTTPS or localhost, microphone permission and a supported MediaRecorder format.'}</p>
           <span class="recording-indicator ${state.recording ? 'active' : ''}" id="record-indicator">Recording in progress</span>
+          <p class="microcopy upload-status" id="upload-status" role="status">${esc(state.uploadStatus || '')}</p>
           <div id="capture-message" style="margin-top:12px">${errorHtml}</div>
         </div>
         <div>
           <span class="field-label">Optional board photo</span>
           <div class="form-row">
-            <label><span class="field-label">Timestamp (seconds or mm:ss)</span><input class="input" id="photo-time" placeholder="01:00" ${canContribute ? '' : 'disabled'} /></label>
+            <label><span class="field-label">Timestamp (seconds, mm:ss or h:mm:ss)</span><input class="input" id="photo-time" placeholder="01:00" ${canContribute ? '' : 'disabled'} /></label>
             <label><span class="field-label">Caption</span><input class="input" id="photo-caption" placeholder="Equation or diagram" ${canContribute ? '' : 'disabled'} /></label>
           </div>
           <label class="upload-button" style="margin-top:12px;display:inline-flex">Choose photo <input id="photo-upload" type="file" accept="image/jpeg,image/png,image/webp" disabled /></label>
@@ -741,47 +758,128 @@ async function validateAudioFile(file) {
   const ext = file.name.split('.').pop().toLowerCase();
   const extAllowed = ['m4a','mp4','mp3','wav','webm','ogg','oga'].includes(ext);
   if (!allowed.includes(file.type) && !extAllowed) throw new Error('Unsupported audio type. Use M4A, MP4, MP3, WAV, WebM or OGG.');
-  if (file.size > 20 * 1024 * 1024) throw new Error('This file is larger than 20 MB.');
+  if (file.size > MAX_AUDIO_BYTES) throw new Error(`This file is ${formatBytes(file.size)}. The limit is ${formatBytes(MAX_AUDIO_BYTES)} per recording.`);
   const objectUrl = URL.createObjectURL(file);
   try {
     const duration = await new Promise((resolve, reject) => {
       const audio = new Audio();
       audio.preload = 'metadata';
       audio.onloadedmetadata = () => {
-        if (!Number.isFinite(audio.duration) || audio.duration <= 0) reject(new Error('The recording duration could not be verified.'));
-        else resolve(audio.duration);
+        // Browser-made WebM has no duration in its header. The service measures it, so do not block here.
+        resolve(Number.isFinite(audio.duration) && audio.duration > 0 ? audio.duration : null);
       };
       audio.onerror = () => reject(new Error('The browser could not read this audio file.'));
       audio.src = objectUrl;
     });
-    if (duration > 180) throw new Error('This recording is longer than 3 minutes.');
     return duration;
   } finally { URL.revokeObjectURL(objectUrl); }
+}
+function uploadKey(file) {
+  return `lectio.upload.${state.lecture.id}.${file.name}.${file.size}.${file.lastModified || 0}`;
+}
+function setUploadStatus(message) {
+  state.uploadStatus = message;
+  const node = $('#upload-status');
+  if (node) node.textContent = message;
+}
+const wait = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+// Sends a large file in parts. A dropped connection resumes from the last byte the service has,
+// and choosing the same file again later picks the upload up where it stopped.
+async function uploadAudioChunked(file) {
+  const lectureId = encodeURIComponent(state.lecture.id);
+  const key = uploadKey(file);
+  let session = null;
+  const savedId = localStorage.getItem(key);
+  if (savedId) {
+    try {
+      const existing = (await apiRequest(`/v1/uploads/${encodeURIComponent(savedId)}`)).upload;
+      if (existing.sizeBytes === file.size) session = existing;
+    } catch { /* expired or gone: start a new one */ }
+    if (!session) localStorage.removeItem(key);
+  }
+  if (!session) {
+    session = (await apiRequest(`/v1/lectures/${lectureId}/uploads`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ uploadedBy: state.memberName, fileName: file.name, sizeBytes: file.size })
+    })).upload;
+    localStorage.setItem(key, session.id);
+  }
+  const uploadPath = `/v1/uploads/${encodeURIComponent(session.id)}`;
+  const chunk = session.chunkBytes || CHUNKED_UPLOAD_FROM_BYTES;
+  let offset = session.receivedBytes || 0;
+  let failures = 0;
+  while (offset < file.size) {
+    setUploadStatus(`Uploading ${file.name}: ${Math.floor((offset / file.size) * 100)}% (${formatBytes(offset)} of ${formatBytes(file.size)}). Keep this page open.`);
+    const end = Math.min(file.size, offset + chunk);
+    try {
+      const response = await apiRequest(`${uploadPath}?offset=${offset}`, {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/octet-stream' },
+        body: file.slice(offset, end)
+      });
+      offset = response.upload.receivedBytes;
+      failures = 0;
+    } catch (error) {
+      const transient = error.code === 'connection_lost' || error.status >= 500 || error.code === 'upload_offset_mismatch';
+      if (!transient || ++failures > 6) {
+        if (error.status === 404) localStorage.removeItem(key);
+        throw error;
+      }
+      setUploadStatus(`Connection problem. Retrying (${failures} of 6)...`);
+      await wait(Math.min(1500 * 2 ** failures, 20000));
+      try { offset = (await apiRequest(uploadPath)).upload.receivedBytes; } catch { /* retry the same offset */ }
+    }
+  }
+  setUploadStatus('Upload received. Checking the audio...');
+  try {
+    const done = await apiRequest(`${uploadPath}/complete`, { method: 'POST' });
+    return done.recording;
+  } finally {
+    localStorage.removeItem(key);
+  }
 }
 async function addAudioFile(file, duration) {
   if (!isApiMode()) throw new Error('Join your connected class before adding a recording. The class service is not connected, so uploads cannot be shared yet.');
   if (allRecordings().length >= 3) throw new Error('This lecture has reached the limit of 3 recordings.');
-  const form = new FormData();
-  form.append('file', file, file.name);
-  form.append('uploadedBy', state.memberName);
-  const response = await apiRequest(`/v1/lectures/${encodeURIComponent(state.lecture.id)}/recordings`, { method:'POST', body:form });
-  state.lecture.recordings = [...state.lecture.recordings, response.recording];
-  render();
-  toast('Recording added to the class.');
+  if (state.uploading) throw new Error('An upload is already in progress.');
+  state.uploading = true;
+  try {
+    let recording;
+    if (file.size > CHUNKED_UPLOAD_FROM_BYTES) {
+      recording = await uploadAudioChunked(file);
+    } else {
+      setUploadStatus(`Uploading ${file.name}...`);
+      const form = new FormData();
+      form.append('file', file, file.name);
+      form.append('uploadedBy', state.memberName);
+      recording = (await apiRequest(`/v1/lectures/${encodeURIComponent(state.lecture.id)}/recordings`, { method:'POST', body:form })).recording;
+    }
+    state.lecture.recordings = [...state.lecture.recordings, recording];
+    setUploadStatus('');
+    state.uploading = false;
+    render();
+    toast('Recording added to the class.');
+  } catch (error) {
+    state.uploading = false;
+    setUploadStatus('');
+    throw error;
+  }
 }
 async function addPhotoFile(file) {
   if (!file) return;
   if (!isApiMode()) throw new Error('Join a connected class before adding board photos. This class is not connected.');
   if (!$('#consent-check')?.checked) throw new Error('Confirm that you have permission to share the recording and photo first.');
   if (!['image/jpeg','image/png','image/webp'].includes(file.type)) throw new Error('Use a JPEG, PNG or WebP photo.');
-  if (file.size > 20 * 1024 * 1024) throw new Error('This photo is larger than 20 MB.');
+  if (file.size > MAX_PHOTO_BYTES) throw new Error(`This photo is ${formatBytes(file.size)}. The limit is ${formatBytes(MAX_PHOTO_BYTES)}.`);
   const timeValue = $('#photo-time').value.trim();
-  if (!timeValue) throw new Error('Add a photo timestamp in seconds or mm:ss.');
+  if (!timeValue) throw new Error('Add a photo timestamp in seconds, mm:ss or h:mm:ss.');
   let timestampSec;
   if (/^\d+(\.\d+)?$/.test(timeValue)) timestampSec = Number(timeValue);
-  else if (/^\d{1,2}:\d{2}$/.test(timeValue)) { const [m,s] = timeValue.split(':').map(Number); if (s >= 60) throw new Error('In mm:ss format, seconds must be below 60.'); timestampSec = m * 60 + s; }
-  else throw new Error('Timestamp must be seconds or mm:ss.');
-  if (timestampSec > 180 || timestampSec < 0) throw new Error('Photo timestamp must be between 0 and 180 seconds.');
+  else if (/^\d+:\d{2}:\d{2}$/.test(timeValue)) { const [h,m,sec] = timeValue.split(':').map(Number); if (m >= 60 || sec >= 60) throw new Error('In h:mm:ss format, minutes and seconds must be below 60.'); timestampSec = h * 3600 + m * 60 + sec; }
+  else if (/^\d+:\d{2}$/.test(timeValue)) { const [m,s] = timeValue.split(':').map(Number); if (s >= 60) throw new Error('In mm:ss format, seconds must be below 60.'); timestampSec = m * 60 + s; }
+  else throw new Error('Timestamp must be seconds, mm:ss or h:mm:ss.');
+  if (!Number.isFinite(timestampSec) || timestampSec < 0) throw new Error('Photo timestamp must be 0 or more.');
   const form = new FormData();
   form.append('file', file, file.name);
   form.append('timestampSec', String(timestampSec));
@@ -798,18 +896,28 @@ function startRecording() {
   if (allRecordings().length >= 3) return toast('This lecture has reached the limit of 3 recordings.');
   navigator.mediaDevices.getUserMedia({ audio: { echoCancellation:true, noiseSuppression:true, autoGainControl:true } }).then((stream) => {
     const mimeType = supportedMime();
-    const recorder = new MediaRecorder(stream, mimeType ? { mimeType } : undefined);
+    const recorder = new MediaRecorder(stream, { ...(mimeType ? { mimeType } : {}), audioBitsPerSecond: RECORDING_BITS_PER_SECOND });
     const chunks = [];
-    recorder.ondataavailable = (event) => { if (event.data.size) chunks.push(event.data); };
+    state.recordBytes = 0;
+    recorder.ondataavailable = (event) => {
+      if (!event.data.size) return;
+      chunks.push(event.data);
+      state.recordBytes += event.data.size;
+      if (state.recordBytes > MAX_AUDIO_BYTES * 0.95 && recorder.state !== 'inactive') {
+        toast('This recording reached the size limit, so Lectio stopped it. Your recording so far will be added.');
+        recorder.stop();
+      }
+    };
     recorder.onerror = () => toast('The browser could not continue recording.');
     recorder.onstop = async () => {
       stream.getTracks().forEach((track) => track.stop());
-      clearTimeout(state.recordTimer);
-      const duration = Math.min(180, (Date.now() - state.recordStartedAt) / 1000);
+      clearInterval(state.recordElapsedTimer);
+      state.recordElapsedTimer = null;
+      releaseWakeLock();
+      const duration = (Date.now() - state.recordStartedAt) / 1000;
       const blob = new Blob(chunks, { type: recorder.mimeType || mimeType });
       state.recording = null;
-      state.recordTimer = null;
-      if (blob.size > 20 * 1024 * 1024) { render(); return toast('The recording exceeded the 20 MB limit.'); }
+      if (blob.size > MAX_AUDIO_BYTES) { render(); return toast(`The recording is ${formatBytes(blob.size)}, over the ${formatBytes(MAX_AUDIO_BYTES)} limit.`); }
       const ext = (blob.type.includes('mp4') ? 'm4a' : blob.type.includes('ogg') ? 'ogg' : 'webm');
       const file = new File([blob], `lectio-recording-${new Date().toISOString().replace(/[:.]/g,'-')}.${ext}`, { type:blob.type });
       try { await addAudioFile(file, duration); } catch (error) { toast(error.message); }
@@ -818,10 +926,24 @@ function startRecording() {
     state.recordStartedAt = Date.now();
     recorder.start(1000);
     render();
-    state.recordTimer = setTimeout(() => stopRecording(), 180000);
-    toast('Recording started. You can record for up to 3 minutes.');
+    requestWakeLock();
+    state.recordElapsedTimer = setInterval(() => {
+      const label = $('#record-start span');
+      if (label) label.textContent = `Recording ${formatTime((Date.now() - state.recordStartedAt) / 1000)}`;
+    }, 1000);
+    toast('Recording started. Keep this page open and your screen on until you press Stop.');
   }).catch((error) => toast(error.name === 'NotAllowedError' ? 'Microphone permission was not granted. Use Upload instead.' : `Microphone unavailable: ${error.message}`));
 }
+async function requestWakeLock() {
+  try { state.wakeLock = await navigator.wakeLock?.request('screen'); } catch { state.wakeLock = null; }
+}
+function releaseWakeLock() {
+  try { state.wakeLock?.release(); } catch { /* already released */ }
+  state.wakeLock = null;
+}
+window.addEventListener('beforeunload', (event) => {
+  if (state.recording || state.uploading) { event.preventDefault(); event.returnValue = ''; }
+});
 function stopRecording() {
   if (state.recording && state.recording.state !== 'inactive') state.recording.stop();
 }
@@ -863,8 +985,20 @@ async function refreshLectureStatus() {
 }
 async function pollJob() {
   const id = state.lecture.id;
+  let failures = 0;
   while (true) {
-    const data = await apiRequest(`/v1/lectures/${encodeURIComponent(id)}/job`);
+    let data;
+    try {
+      data = await apiRequest(`/v1/lectures/${encodeURIComponent(id)}/job`);
+      failures = 0;
+    } catch (error) {
+      // A long lecture can take many minutes. Ride out short network drops and server restarts.
+      if ((error.code === 'connection_lost' || error.status >= 500) && ++failures <= 30) {
+        await new Promise((resolve) => setTimeout(resolve, 4000));
+        continue;
+      }
+      throw error;
+    }
     state.lecture.job = data.job;
     state.lastJobPoll = new Date().toISOString();
     render();
