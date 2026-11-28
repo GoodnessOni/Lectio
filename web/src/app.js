@@ -1,0 +1,1405 @@
+const $ = (selector, root = document) => root.querySelector(selector);
+const $$ = (selector, root = document) => [...root.querySelectorAll(selector)];
+const STORE = {
+  api: 'lectio.apiBaseUrl',
+  token: 'lectio.inviteToken',
+  classId: 'lectio.classId',
+  name: 'lectio.displayName',
+};
+const state = {
+  view: 'landing',
+  lecture: null,
+  classInfo: null,
+  memberName: localStorage.getItem(STORE.name) || '',
+  token: localStorage.getItem(STORE.token) || '',
+  apiBaseUrl: localStorage.getItem(STORE.api) || window.LECTIO_CONFIG?.apiBaseUrl || '',
+  extraRecordings: [],
+  extraPhotos: [],
+  selectedRecordingId: null,
+  activeSegmentId: null,
+  activePhotoId: null,
+  answers: {},
+  currentModal: null,
+  recording: null,
+  recordTimer: null,
+  recordElapsedTimer: null,
+  recordBytes: 0,
+  wakeLock: null,
+  uploading: false,
+  uploadStatus: '',
+  recordStartedAt: null,
+  audioObjectUrl: null,
+  audioVariant: 'original',
+  audioElement: null,
+  mediaUrls: new Map(),
+  message: '',
+  localLectures: [],
+  remoteLectures: [],
+  lastJobPoll: null
+};
+
+function esc(value = '') {
+  return String(value).replace(/[&<>"']/g, (ch) => ({ '&':'&amp;', '<':'&lt;', '>':'&gt;', '"':'&quot;', "'":'&#39;' }[ch]));
+}
+function toast(message) {
+  const node = $('#toast');
+  node.textContent = message;
+  node.classList.add('show');
+  clearTimeout(toast.timer);
+  toast.timer = setTimeout(() => node.classList.remove('show'), 3200);
+}
+function apiBase() { return (state.apiBaseUrl || '').trim().replace(/\/$/, ''); }
+function isApiMode() { return Boolean(apiBase()); }
+function apiHeaders(extra = {}) {
+  const headers = { ...extra };
+  if (state.token) headers['X-Invite-Token'] = state.token;
+  return headers;
+}
+async function apiRequest(path, options = {}) {
+  if (!isApiMode()) throw new Error('Lectio is not connected to the class service. Ask the person maintaining this installation to check the connection settings.');
+  const { noInviteToken = false, ...fetchOptions } = options;
+  const url = `${apiBase()}${path}`;
+  const headers = noInviteToken ? { ...(fetchOptions.headers || {}) } : apiHeaders(fetchOptions.headers || {});
+  let response;
+  try {
+    response = await fetch(url, { ...fetchOptions, headers });
+  } catch {
+    const error = new Error('Lectio could not reach the class service. Check that the service address is correct, the server is running, and this website is allowed by the server CORS settings.');
+    error.code = 'connection_lost';
+    throw error;
+  }
+  if (!response.ok) {
+    let message = `Lectio could not complete that request. Check your connection and try again.`;
+    let code = 'request_failed';
+    try {
+      const body = await response.json();
+      message = body?.error?.message || message;
+      code = body?.error?.code || code;
+    } catch { /* response did not contain JSON */ }
+    const err = new Error(message);
+    err.code = code;
+    err.status = response.status;
+    throw err;
+  }
+  if (response.status === 204) return null;
+  const contentType = response.headers.get('content-type') || '';
+  return contentType.includes('application/zip') ? response.blob() : response.json();
+}
+async function apiMedia(assetId) {
+  if (!isApiMode()) throw new Error('Connect to your class to access its source recording.');
+  let response;
+  try {
+    response = await fetch(`${apiBase()}/v1/media/${encodeURIComponent(assetId)}`, { headers: apiHeaders() });
+  } catch {
+    throw new Error('The source file could not be reached. Check the class connection and try again.');
+  }
+  if (!response.ok) throw new Error('The source file could not be loaded. Check that you still have access to this class.');
+  return URL.createObjectURL(await response.blob());
+}
+// Upload limits. The service is the authority; these checks only save a doomed upload.
+const MAX_AUDIO_BYTES = 150 * 1024 * 1024;
+const MAX_PHOTO_BYTES = 20 * 1024 * 1024;
+const CHUNKED_UPLOAD_FROM_BYTES = 8 * 1024 * 1024;
+// 32 kbps Opus or AAC is clear for speech and keeps a full lecture near 14 MB per hour.
+const RECORDING_BITS_PER_SECOND = 32000;
+function formatTime(seconds = 0) {
+  const s = Math.max(0, Math.floor(Number(seconds) || 0));
+  const mm = String(Math.floor((s % 3600) / 60)).padStart(2,'0');
+  const ss = String(s % 60).padStart(2,'0');
+  return s >= 3600 ? `${Math.floor(s / 3600)}:${mm}:${ss}` : `${String(Math.floor(s / 60)).padStart(2,'0')}:${ss}`;
+}
+function formatBytes(bytes) {
+  return bytes >= 1024 * 1024 ? `${(bytes / (1024 * 1024)).toFixed(bytes >= 100 * 1024 * 1024 ? 0 : 1)} MB` : `${Math.max(1, Math.round(bytes / 1024))} KB`;
+}
+function formatDate(dateString) {
+  if (!dateString) return 'Date not set';
+  return new Intl.DateTimeFormat('en-GB', { day:'numeric', month:'short', year:'numeric' }).format(new Date(`${dateString}T00:00:00`));
+}
+function setView(view) {
+  if (state.recording && view !== 'capture') stopRecording();
+  if (!['notes','capture','quiz','offline'].includes(view)) $('#lecture-audio')?.pause();
+  state.view = view;
+  render();
+  window.scrollTo({ top: 0, behavior: matchMedia('(prefers-reduced-motion: reduce)').matches ? 'auto' : 'smooth' });
+  announceView();
+}
+// After a view change, put keyboard and screen reader focus on the new page heading.
+function announceView() {
+  const heading = state.view === 'landing' ? $('#landing-view h1') : $('#workspace-view h1');
+  document.title = state.view === 'landing'
+    ? 'Lectio | Keep the whole lesson'
+    : `${heading?.textContent?.trim() || 'Workspace'} | Lectio`;
+  if (!heading) return;
+  heading.setAttribute('tabindex', '-1');
+  heading.focus({ preventScroll: true });
+}
+function releaseMediaUrls() {
+  state.audioElement?.pause();
+  if (state.audioObjectUrl) URL.revokeObjectURL(state.audioObjectUrl);
+  state.audioObjectUrl = null;
+  state.audioVariant = 'original';
+  state.activeSegmentId = null;
+  state.activePhotoId = null;
+  for (const url of state.mediaUrls.values()) URL.revokeObjectURL(url);
+  state.mediaUrls.clear();
+  state.audioElement = null;
+}
+function allRecordings() {
+  const base = state.lecture?.recordings || [];
+  return [...base, ...state.extraRecordings];
+}
+function allPhotos() {
+  return [...(state.lecture?.photos || []), ...state.extraPhotos];
+}
+function currentPublishedRecording() {
+  const id = state.lecture.selection?.recordingId;
+  return allRecordings().find((recording) => recording.id === id) || null;
+}
+function selectedRecording() {
+  return allRecordings().find((recording) => recording.id === state.selectedRecordingId) || null;
+}
+function getSegment(id) {
+  return (state.lecture.transcript?.segments || []).find((segment) => segment.id === id) || null;
+}
+function lectureStatusLabel(status) {
+  return ({ ready:'Ready to study', draft:'Needs a recording', processing:'Preparing lecture', failed:'Needs attention' })[status] || 'Not started';
+}
+function statusClass(status) {
+  if (status === 'ready' || status === 'succeeded') return '';
+  if (status === 'failed') return 'error';
+  return 'warn';
+}
+function statusText() {
+  const job = state.lecture.job;
+  if (job?.status === 'running' || job?.status === 'queued') {
+    const stages = { queued:'Waiting to process', ranking:'Comparing recordings', selecting:'Choosing a source', cleaning:'Reducing background noise', transcribing:'Preparing transcript', generating:'Creating notes and questions', done:'Ready to study' };
+    return stages[job.stage] || 'Preparing lecture';
+  }
+  if (job?.status === 'failed') return 'Needs attention';
+  const labels = { ready:'Ready to study', draft:'Needs a recording', processing:'Preparing lecture', failed:'Needs attention' };
+  return labels[state.lecture.status] || 'Not started';
+}
+function updateLandingAccessNote() {
+  const note = $('#class-access-note');
+  if (!note) return;
+  note.textContent = isApiMode()
+    ? 'No separate account is needed. Join with the invitation shared by your class.'
+    : 'No separate account is needed. Class invitations work once this website is connected to the shared Lectio service.';
+}
+function render() {
+  const previousPlayer = $('#lecture-audio');
+  const previousPlayback = previousPlayer ? {
+    currentTime: previousPlayer.currentTime,
+    paused: previousPlayer.paused,
+    volume: previousPlayer.volume,
+    playbackRate: previousPlayer.playbackRate,
+    muted: previousPlayer.muted
+  } : null;
+
+  updateLandingAccessNote();
+  const landing = $('#landing-view');
+  const workspace = $('#workspace-view');
+  landing.hidden = state.view !== 'landing';
+  workspace.hidden = state.view === 'landing';
+  const footer = $('#landing-footer'); if (footer) footer.hidden = state.view !== 'landing';
+  document.body.classList.toggle('workspace-active', state.view !== 'landing');
+  if (state.view === 'landing') return;
+
+  workspace.innerHTML = renderWorkspaceShell(renderViewContent());
+  state.audioElement = $('#lecture-audio');
+
+  const nextPlayer = state.audioElement;
+  if (nextPlayer && previousPlayback) {
+    const restore = () => {
+      if (!nextPlayer.isConnected) return;
+      try {
+        nextPlayer.volume = previousPlayback.volume;
+        nextPlayer.playbackRate = previousPlayback.playbackRate;
+        nextPlayer.muted = previousPlayback.muted;
+        if (Number.isFinite(previousPlayback.currentTime) && previousPlayback.currentTime >= 0) {
+          const maxTime = Number.isFinite(nextPlayer.duration) ? nextPlayer.duration : previousPlayback.currentTime;
+          nextPlayer.currentTime = Math.min(previousPlayback.currentTime, maxTime);
+        }
+        if (!previousPlayback.paused) nextPlayer.play().catch(() => {});
+      } catch { /* Metadata may not be ready yet; the loadedmetadata handler retries. */ }
+    };
+    if (nextPlayer.readyState >= 1) restore();
+    else nextPlayer.addEventListener('loadedmetadata', restore, { once:true });
+  }
+  wireDynamicInputs();
+}
+function renderWorkspaceShell(content) {
+  const nav = [
+    ['workspace','Course home'], ['notes','Lecture'], ['capture','Recordings'], ['quiz','Practice'], ['offline','Offline study']
+  ];
+  const courseLabel = state.classInfo?.courseCode || 'Your class';
+  const courseTitle = state.classInfo?.title || 'Class workspace';
+  return `
+    <div class="workspace-rail">
+      <div class="rail-course"><strong>${esc(courseLabel)}</strong><span>${esc(courseTitle)}</span></div>
+      <nav class="rail-nav" aria-label="Course navigation">
+        ${nav.map(([view,label]) => `<button class="${state.view === view ? 'active' : ''}" data-action="view" data-view="${view}" ${state.view === view ? 'aria-current="page"' : ''}>${label}</button>`).join('')}
+      </nav>
+      <div class="rail-bottom"><div class="rail-access"><b>${isApiMode() ? 'Class connected' : 'Connection unavailable'}</b>${isApiMode() ? 'Your class invitation provides access to this course.' : 'Reconnect the shared Lectio service before recording or uploading.'}</div><button class="rail-setup-link" data-action="view" data-view="settings">Connection details</button></div>
+    </div>
+    <section class="workspace-main">${content}</section>
+    ${renderAudioDock()}
+  `;
+}
+function renderViewContent() {
+  if (state.view === 'workspace') return renderOverview();
+  if (state.view === 'capture') return state.lecture ? renderCapture() : renderNoLecture('Capture a lecture');
+  if (state.view === 'notes') return state.lecture ? renderNotes() : renderNoLecture('Verified notes');
+  if (state.view === 'quiz') return state.lecture ? renderQuiz() : renderNoLecture('Practice questions');
+  if (state.view === 'offline') return state.lecture ? renderOffline() : renderNoLecture('Offline study pack');
+  if (state.view === 'settings') return renderSettings();
+  return renderOverview();
+}
+function renderWorkspaceHeader(title, sub, actions = '') {
+  const context = state.classInfo?.courseCode || state.classInfo?.title || '';
+  return `<div class="workspace-head"><div>${context ? `<p class="workspace-context">${esc(context)}</p>` : ''}<h1>${title}</h1><p>${sub}</p></div><div class="head-actions">${actions}</div></div>`;
+}
+function renderAudioDock() {
+  const lectureViews = ['notes','capture','quiz','offline'];
+  if (!state.lecture || !lectureViews.includes(state.view)) return '';
+  const originalAvailable = Boolean(audioAssetId('original'));
+  const cleanedAvailable = Boolean(audioAssetId('cleaned'));
+  if (!originalAvailable && !cleanedAvailable && !state.audioObjectUrl) return '';
+  const recording = currentPublishedRecording();
+  const title = recording?.fileName || 'Lecture recording';
+  const audioControls = state.audioObjectUrl
+    ? `<audio id="lecture-audio" controls preload="metadata" src="${esc(state.audioObjectUrl)}" aria-label="Lecture audio playback"></audio>`
+    : `<button class="audio-dock-load" type="button" data-action="audio-load">Load recording</button>`;
+  return `<aside class="lecture-audio-dock" aria-label="Persistent lecture audio player">
+    <div class="audio-dock-source"><strong title="${esc(title)}">${esc(title)}</strong></div>
+    <div class="audio-dock-controls">
+      <div class="audio-dock-variants" role="group" aria-label="Audio version">
+        ${originalAvailable ? `<button type="button" class="${state.audioVariant === 'original' ? 'active' : ''}" data-action="audio-variant" data-variant="original" aria-pressed="${state.audioVariant === 'original'}">Original</button>` : ''}
+        ${cleanedAvailable ? `<button type="button" class="${state.audioVariant === 'cleaned' ? 'active' : ''}" data-action="audio-variant" data-variant="cleaned" aria-pressed="${state.audioVariant === 'cleaned'}">Noise-reduced</button>` : ''}
+      </div>
+      ${audioControls}
+    </div>
+  </aside>`;
+}
+
+function renderNoLecture(title) {
+  return `${renderWorkspaceHeader(title, 'Choose a lecture from this course or create one to begin.', '')}
+    <div class="empty-state no-lecture"><h2>No lecture selected.</h2><p>Choose a lecture from the course home, or create the first lecture for this class. Recording, notes and practice become available when a lecture exists.</p>${isApiMode() ? '<button class="button button-gold button-small" data-action="lecture-create">Create lecture</button>' : '<button class="button button-gold button-small" data-action="view" data-view="settings">Connection details</button>'}<button class="inline-link" data-action="view" data-view="workspace">Back to course home</button></div>`;
+}
+function renderOverview() {
+  const lectureRows = [];
+  const known = new Set();
+  if (state.remoteLectures.length) {
+    for (const row of state.remoteLectures) {
+      const current = state.lecture?.id === row.id ? { ...row, ...state.lecture } : row;
+      lectureRows.push(current); known.add(row.id);
+    }
+  }
+  if (state.lecture?.id && !known.has(state.lecture.id)) { lectureRows.push(state.lecture); known.add(state.lecture.id); }
+  const actions = `<button class="button button-gold button-small" data-action="lecture-create">Add a lecture <span>＋</span></button>`;
+  const sub = `Course ${esc(state.classInfo?.courseCode || '')}. Class member: ${esc(state.memberName)}.`;
+  return `${renderWorkspaceHeader(esc(state.classInfo?.title || 'Course home'), sub, actions)}
+    <div class="overview-grid">
+      <div>
+        <div class="section-title"><div><h2>Lectures</h2><p>One published record for everyone in this class.</p></div></div>
+        <div class="lecture-list">
+          ${lectureRows.length ? lectureRows.map((lecture) => `<div class="lecture-row"><button class="lecture-open" data-action="open-lecture" data-id="${esc(lecture.id)}"><h3>${esc(lecture.title)}</h3><p>${formatDate(lecture.lectureDate)}. ${lecture.recordings?.length || 0} recordings</p></button><div class="row-status">${esc(lectureStatusLabel(lecture.status))}</div></div>`).join('') : `<div class="empty-state"><h3>No lectures in this course yet.</h3><p>Create the first lecture, then invite classmates to contribute recordings.</p><button class="button button-gold button-small" data-action="lecture-create">Create the first lecture</button></div>`}
+        </div>
+      </div>
+      <aside class="side-note"><span class="note-heading">Class invitation</span><p>Use the invitation shared by your class representative. It gives you access to the course without asking you to create another account.</p><button class="inline-link" data-action="copy-invite">Copy class invitation</button></aside>
+    </div>`;
+}
+function supportedMime() {
+  if (!window.MediaRecorder?.isTypeSupported) return '';
+  return ['audio/mp4','audio/webm;codecs=opus','audio/webm','audio/ogg;codecs=opus','audio/ogg'].find((mime) => MediaRecorder.isTypeSupported(mime)) || '';
+}
+function canRecord() {
+  return Boolean(window.isSecureContext && navigator.mediaDevices?.getUserMedia && window.MediaRecorder && supportedMime());
+}
+function renderRecordingItem(recording) {
+  const q = recording.quality;
+  const score = q?.score == null ? null : Math.round(q.score * 100);
+  const flagNames = { noisy:'background noise', possibly_incomplete:'possibly incomplete', clipping:'clipped audio', low_speech:'low speech level', suspect:'unusual recording' };
+  const flags = q?.flags?.length ? q.flags.map((flag) => flagNames[flag] || flag).join(', ') : '';
+  const isPublished = state.lecture.selection?.recordingId === recording.id;
+  const pending = state.lecture.selection?.pendingRecordingId === recording.id;
+  const previewKey = `recording:${recording.id}`;
+  const previewUrl = state.mediaUrls?.get(previewKey);
+  const preview = recording.audioAssetId
+    ? (previewUrl
+      ? `<audio class="recording-audio-preview" controls preload="metadata" src="${esc(previewUrl)}" aria-label="Listen to ${esc(recording.fileName)}"></audio>`
+      : `<button class="recording-preview-action" type="button" data-action="recording-listen" data-recording-id="${esc(recording.id)}">Listen to original recording</button>`)
+    : '<small>Original audio is not available.</small>';
+  return `<div class="recording-item"><div><strong>${esc(recording.fileName)}</strong><small>Uploaded by ${esc(recording.uploadedBy || 'Classmate')}. Duration ${formatTime(recording.durationSec)}. Size ${(recording.sizeBytes / 1024 / 1024).toFixed(1)} MB.</small>${score !== null ? `<div class="quality-meter"><i style="width:${score}%"></i></div><small>Comparison signal ${score}/100 (heuristic)${flags ? `. Listen for: ${esc(flags)}` : ''}</small>` : `<small>Waiting for audio comparison</small>`}<div class="recording-preview" data-recording-preview="${esc(recording.id)}">${preview}</div></div><div class="recording-side">${isPublished ? '<b>Selected recording</b>' : pending ? '<b>Pending selection</b>' : `<label><input type="radio" name="recording-choice" value="${esc(recording.id)}" aria-label="Select ${esc(recording.fileName)}" ${state.selectedRecordingId === recording.id ? 'checked' : ''} /> <span aria-hidden="true">Select</span></label>`}</div></div>`;
+}
+
+async function loadRecordingPreview(recordingId) {
+  const recording = allRecordings().find((item) => item.id === recordingId);
+  if (!recording?.audioAssetId) throw new Error('The original recording is not available for playback.');
+  const holder = Array.from(document.querySelectorAll('[data-recording-preview]'))
+    .find((node) => node.dataset.recordingPreview === recordingId);
+  if (!holder) throw new Error('The recording preview could not be opened. Reopen the recordings list and try again.');
+
+  const previewKey = `recording:${recording.id}`;
+  let objectUrl = state.mediaUrls.get(previewKey);
+  if (!objectUrl) {
+    objectUrl = await apiMedia(recording.audioAssetId);
+    state.mediaUrls.set(previewKey, objectUrl);
+  }
+
+  const player = document.createElement('audio');
+  player.className = 'recording-audio-preview';
+  player.controls = true;
+  player.preload = 'metadata';
+  player.setAttribute('aria-label', `Listen to ${recording.fileName}`);
+  player.src = objectUrl;
+  holder.replaceChildren(player);
+}
+function renderCapture() {
+  const recordings = allRecordings();
+  const photos = allPhotos();
+  const busy = ['queued','running'].includes(state.lecture.job?.status);
+  const recordAvailable = canRecord();
+  const canContribute = isApiMode();
+  const accessNotice = !canContribute ? `<div class="service-notice access-notice" role="status"><strong>The class service is not connected.</strong><p>Recording and upload are unavailable. Files selected here would not reach classmates, so Lectio has disabled those actions.</p><button class="inline-link" data-action="view" data-view="settings">Open connection details</button></div>` : '';
+  const currentError = state.lecture.error || state.lecture.job?.error || null;
+  const errorHtml = currentError ? (currentError.code === 'backend_not_configured' ? `<div class="service-notice" role="alert"><strong>Recording cannot be processed yet.</strong><p>${esc(currentError.message)}</p><button class="inline-link" data-action="view" data-view="settings">Open connection details</button></div>` : currentError.code === 'connection_lost' ? `<div class="warning-line" role="alert"><strong>Connection interrupted.</strong><p>${esc(currentError.message)} The latest published notes have not been changed. Reconnect, then check the lecture status.</p><button class="inline-link" data-action="refresh-lecture">Check lecture status</button></div>` : `<div class="error-line" role="alert"><strong>Lectio couldn't complete that step.</strong><p>${esc(currentError.message || 'Please check the connection and try again.')}</p>${currentError.retryable ? ' <button class="inline-link" data-action="process">Try again</button>' : ''}</div>`) : '';
+  return `${renderWorkspaceHeader('Record and compare', `${esc(state.lecture.title)}. ${formatDate(state.lecture.lectureDate)}`, `<span class="status-label ${statusClass(state.lecture.status)}">${esc(statusText())}</span>`)}
+    ${accessNotice}
+    <div class="section-title"><div><h2>Contribute to this lecture</h2><p>Up to 3 audio recordings per lecture, each up to 150 MB. That holds a full lecture of several hours. Long files upload in parts and can resume if your connection drops.</p></div></div>
+    <div class="capture-layout">
+      <div class="form-stack">
+        <label class="consent-check"><input id="consent-check" type="checkbox" ${canContribute ? '' : 'disabled'} /><span>I have permission to share this recording and any clearly identifiable people or board photos with this class. <span class="required-note">Required before sharing.</span></span></label><p class="microcopy consent-legal-note">This reminder does not replace legal clearance. Follow your institution’s recording, privacy and consent rules.</p>
+        <div>
+          <span class="field-label">Audio recording</span>
+          <div class="record-row">
+            <button class="record-button" id="record-start" data-action="record-start" ${(!canContribute || !recordAvailable || busy || recordings.length >= 3) ? 'disabled' : 'disabled'}>● <span>${state.recording ? 'Recording...' : 'Record in browser'}</span></button>
+            <button class="button button-quiet button-small" id="record-stop" data-action="record-stop" ${state.recording ? '' : 'disabled'}>Stop recording</button>
+            <label class="upload-button" id="audio-upload-label">Upload audio <input id="audio-upload" type="file" accept=".m4a,.mp4,.mp3,.wav,.webm,.ogg,.oga,audio/mp4,audio/mpeg,audio/wav,audio/webm,audio/ogg" ${(!canContribute || busy || recordings.length >= 3) ? 'disabled' : 'disabled'}/></label>
+          </div>
+          <p class="microcopy" style="margin-top:9px">${!canContribute ? 'Join a class with an active Lectio connection to record or upload a lecture.' : recordAvailable ? 'Microphone recording is available in this secure browser context.' : 'Browser recording is unavailable here. Use Upload instead. Recording needs HTTPS or localhost, microphone permission and a supported MediaRecorder format.'}</p>
+          <span class="recording-indicator ${state.recording ? 'active' : ''}" id="record-indicator">Recording in progress</span>
+          <p class="microcopy upload-status" id="upload-status" role="status">${esc(state.uploadStatus || '')}</p>
+          <div id="capture-message" style="margin-top:12px">${errorHtml}</div>
+        </div>
+        <div>
+          <span class="field-label">Optional board photo</span>
+          <div class="form-row">
+            <label><span class="field-label">Timestamp (seconds, mm:ss or h:mm:ss)</span><input class="input" id="photo-time" placeholder="01:00" ${canContribute ? '' : 'disabled'} /></label>
+            <label><span class="field-label">Caption</span><input class="input" id="photo-caption" placeholder="Equation or diagram" ${canContribute ? '' : 'disabled'} /></label>
+          </div>
+          <label class="upload-button" style="margin-top:12px;display:inline-flex">Choose photo <input id="photo-upload" type="file" accept="image/jpeg,image/png,image/webp" disabled /></label>
+          <p class="microcopy" style="margin-top:8px">JPEG, PNG or WebP, up to 20 MB. Add the moment shown in the lecture. Lectio does not guess photo timestamps.</p>
+        </div>
+        <div>
+          <span class="field-label">Processing</span>
+          <div class="record-row"><button class="button button-gold button-small" data-action="process" ${recordings.length === 0 || busy || !canContribute ? 'disabled' : ''}>${state.lecture.revision > 0 ? 'Process again' : 'Process lecture'}</button><button class="button button-quiet button-small" data-action="view" data-view="settings">Connection details</button></div>
+          <p class="microcopy" style="margin-top:9px">Lectio compares the recordings and transcribes one selected file. The comparison is a guide, not a guarantee. Listen and choose another file when it sounds clearer.</p>
+        </div>
+      </div>
+      <aside>
+        <div class="section-title"><div><h2>Recordings <span class="count-note">${recordings.length}/3</span></h2><p>Listen before accepting the suggested recording.</p></div></div>
+        <div class="recording-list">${recordings.map(renderRecordingItem).join('') || '<p class="microcopy">No recordings yet. Upload one to begin.</p>'}</div>
+        ${state.lecture.selection ? `<div class="warning-line" style="margin-top:18px">${esc(state.lecture.selection.explanation || 'The backend selected a recording using audio heuristics. Listen and override if needed.')}</div>` : ''}
+        ${photos.length ? `<div style="margin-top:30px"><span class="field-label">Board photos (${photos.length})</span>${photos.map((photo) => `<p class="microcopy">${esc(photo.fileName)}. ${formatTime(photo.timestampSec)}. ${esc(photo.caption || 'No caption')}</p>`).join('')}</div>` : ''}
+      </aside>
+    </div>`;
+}
+function renderEvidenceTimeline() {
+  const segments = state.lecture.transcript?.segments || [];
+  const notes = state.lecture.notes?.sections || [];
+  const photos = allPhotos();
+  const moments = new Map();
+  const notesWithoutSource = [];
+
+  const ensureMoment = (seconds) => {
+    const at = Math.max(0, Math.round(Number(seconds) || 0));
+    if (!moments.has(at)) moments.set(at, { at, segments:[], notes:[], photos:[] });
+    return moments.get(at);
+  };
+
+  for (const segment of segments) ensureMoment(segment.startSec).segments.push(segment);
+  for (const photo of photos) ensureMoment(photo.timestampSec).photos.push(photo);
+
+  for (const note of notes) {
+    const sourceIds = Array.isArray(note.sourceSegmentIds) ? note.sourceSegmentIds : [];
+    const sourceSegments = sourceIds.map((id) => getSegment(id)).filter(Boolean).sort((a,b) => a.startSec - b.startSec);
+    if (sourceSegments.length) ensureMoment(sourceSegments[0].startSec).notes.push(note);
+    else notesWithoutSource.push(note);
+  }
+
+  if (!moments.size && !notesWithoutSource.length) {
+    return `<div class="empty-state"><h2>The lecture timeline is not ready yet.</h2><p>After this lecture is processed, its transcript, source-linked notes and board photos will appear here in chronological order.</p></div>`;
+  }
+
+  const ordered = [...moments.values()].sort((a,b) => a.at - b.at);
+  const timeline = ordered.map((moment) => {
+    const segmentHtml = moment.segments.map((segment) => `
+      <button class="timeline-transcript ${state.activeSegmentId === segment.id ? 'active' : ''}" id="timeline-segment-${esc(segment.id)}" type="button" data-action="source" data-segment="${esc(segment.id)}" >
+        <span class="sr-only">Play lecture from ${formatTime(segment.startSec)}. </span><span class="timeline-transcript-copy">${esc(segment.text)}</span>
+      </button>`).join('');
+
+    const noteHtml = moment.notes.map((note) => {
+      const sourceIds = Array.isArray(note.sourceSegmentIds) ? note.sourceSegmentIds : [];
+      const sourceButtons = sourceIds.map((id) => {
+        const source = getSegment(id);
+        return source ? `<button class="source-button" type="button" data-action="source" data-segment="${esc(id)}" >Listen at ${formatTime(source.startSec)}<span class="sr-only"> to the supporting source for this note</span></button>` : '';
+      }).join('');
+      const steps = Array.isArray(note.steps) && note.steps.length ? `<ol>${note.steps.map((step) => `<li>${esc(step)}</li>`).join('')}</ol>` : '';
+      return `<section class="timeline-note"><h2>${esc(note.heading)}</h2><p>${esc(note.body)}</p>${steps}<div class="timeline-note-sources">${sourceButtons}</div></section>`;
+    }).join('');
+
+    const photoHtml = moment.photos.map((photo) => {
+      const url = state.mediaUrls.get(photo.id);
+      const active = state.activePhotoId === photo.id;
+      return `<figure class="timeline-photo ${active ? 'active' : ''}" id="timeline-photo-${esc(photo.id)}">
+        <button class="timeline-photo-open" type="button" data-action="photo-source" data-photo="${esc(photo.id)}"><span class="sr-only">Open board photo and play lecture from ${formatTime(photo.timestampSec)}. </span>
+          ${url ? `<img src="${url}" alt="${esc(photo.caption || photo.fileName)}" loading="lazy"/>` : `<span class="timeline-photo-placeholder">Open board photo</span>`}
+          <span class="timeline-photo-caption"><strong>${esc(photo.caption || photo.fileName)}</strong><small>${formatTime(photo.timestampSec)} · Board photo</small></span>
+        </button>
+      </figure>`;
+    }).join('');
+
+    return `<article class="lecture-moment">
+      <time class="lecture-moment-time">${formatTime(moment.at)}</time>
+      <div class="lecture-moment-content">${segmentHtml}${noteHtml}${photoHtml}</div>
+    </article>`;
+  }).join('');
+
+  const unlinked = notesWithoutSource.length ? `<section class="timeline-unlinked"><h2>Additional notes</h2>${notesWithoutSource.map((note) => `<article class="timeline-note"><h2>${esc(note.heading)}</h2><p>${esc(note.body)}</p>${Array.isArray(note.steps) && note.steps.length ? `<ol>${note.steps.map((step) => `<li>${esc(step)}</li>`).join('')}</ol>` : ''}</article>`).join('')}</section>` : '';
+  return `<div class="lecture-timeline">${timeline}${unlinked}</div>`;
+}
+function renderNotes() {
+  const status = `<span class="status-label ${statusClass(state.lecture.status)}">${esc(statusText())}</span>`;
+  const revision = state.lecture.revision ? `Revision ${state.lecture.revision} published` : 'Published lecture materials';
+  const processingNotice = state.lecture.job?.status === 'running'
+    ? `<div class="warning-line" role="status">A new revision is processing. The last published lecture materials remain available.</div>`
+    : state.lecture.job?.status === 'failed'
+      ? `<div class="warning-line" role="status">The latest processing attempt did not finish. The previous published revision remains available.</div>`
+      : '';
+
+  return `${renderWorkspaceHeader(esc(state.lecture.title), `${revision}.`, status)}
+    ${processingNotice}
+    ${renderEvidenceTimeline()}
+    ${(state.lecture.notes?.unsupportedClaims || []).length ? `<div class="warning-line" style="margin-top:22px">Some claims could not be supported by the source: ${state.lecture.notes.unsupportedClaims.map(esc).join('; ')}</div>` : ''}`;
+}
+function renderQuiz() {
+  const questions = state.lecture.questions || [];
+  return `${renderWorkspaceHeader('Practice what stayed with you', `${esc(state.lecture.title)}. Questions from the published revision`, '')}
+    <div class="section-title"><div><h2>Practice questions</h2><p>Choose an answer, read the explanation and return to the transcript when you want to check the source.</p></div></div>
+    ${questions.length ? `<div class="quiz-list">${questions.map((q,index) => {
+      const selected = state.answers[q.id];
+      const answered = selected != null;
+      const correct = selected === q.answerId;
+      return `<article class="quiz-question"><span class="note-kind">QUESTION ${String(index + 1).padStart(2,'0')}</span><h3>${esc(q.prompt)}</h3><div class="choice-list">${q.choices.map((choice,i) => `<button type="button" aria-pressed="${selected === choice.id}" class="choice ${selected === choice.id ? 'selected' : ''} ${answered && choice.id === q.answerId ? 'correct' : ''} ${answered && selected === choice.id && !correct ? 'incorrect' : ''}" data-action="answer" data-question="${esc(q.id)}" data-choice="${esc(choice.id)}"><span class="choice-key">${String.fromCharCode(65+i)}</span><span>${esc(choice.text)}</span></button>`).join('')}</div>${answered ? `<div class="quiz-feedback" role="status"><strong class="${correct ? '' : 'wrong'}">${correct ? 'Correct.' : 'Not quite.'}</strong> ${esc(q.explanation)}<br/><button class="source-button" style="margin-top:10px" data-action="source" data-segment="${esc(q.sourceSegmentIds[0])}">Go to lecture source at ${formatTime(getSegment(q.sourceSegmentIds[0])?.startSec || 0)}</button></div>` : ''}</article>`;
+    }).join('')}</div>` : `<div class="empty-state"><h2>Practice questions are not ready yet.</h2><p>Questions will appear here after the class service has processed this lecture.</p></div>`}`;
+}
+function renderOffline() {
+  const canExport = Boolean(state.lecture.export?.available);
+  const audioPresent = Boolean(state.extraRecordings.some((item) => item.id === state.lecture.selection?.recordingId && item.blob) || state.localAudioBlob);
+  const lessonDescription = 'The study pack keeps the published notes, transcript and practice questions together. Available source audio and board photos are included.';
+  return `${renderWorkspaceHeader('Take the lesson with you', 'An extracted study pack can open in a desktop browser without a network connection.', '')}
+    
+    <div class="offline-layout">
+      <div class="offline-preview"><span class="note-kind">OFFLINE STUDY PACK</span><h2>${esc(state.lecture.title)}</h2><p>${lessonDescription}</p>
+        <div class="offline-list"><div><span>Notes and worked steps</span><span>Included</span></div><div><span>Transcript and source timestamps</span><span>Included</span></div><div><span>Practice questions and answer feedback</span><span>Included</span></div><div><span>Original and cleaned audio</span><span>${audioPresent ? 'Local file available' : 'Not supplied'}</span></div><div><span>Board photos</span><span>${state.extraPhotos.length ? 'Local photo available' : 'Not supplied'}</span></div></div>
+        <button class="button button-gold" data-action="download-pack" ${canExport ? '' : 'disabled'}>Download study pack</button>
+      </div>
+      <aside class="offline-warning"><b class="offline-warning-title">How to open it</b>Download the ZIP, extract it, then open <code>index.html</code> in a laptop browser. The reader embeds its manifest and does not fetch it from <code>file://</code>. The contract does not guarantee that opening an extracted ZIP directly on a phone will work in every browser.<br/><br/>You can inspect these notes, transcript and practice questions without a network connection. A class export will also include its available source audio and board photos.</aside>
+    </div>`;
+}
+function renderSettings() {
+  const initialConnectionStatus = isApiMode()
+    ? 'Address saved. Test the connection to confirm the service is reachable.'
+    : 'No service address has been saved in this browser.';
+  return `${renderWorkspaceHeader('Connection details', 'For the person maintaining this Lectio site. Students only need their class invitation.', '')}
+    <div class="connection-settings">
+      <section class="connection-row" aria-labelledby="connection-service-title">
+        <div class="connection-copy">
+          <h2 id="connection-service-title">Class service</h2>
+          <p>Connect this website to the shared Lectio service. This address is for the site maintainer, not students.</p>
+        </div>
+        <div class="connection-detail">
+          <label class="field-label" for="api-base">Service address</label>
+          <div class="connection-entry">
+            <input class="input" id="api-base" type="url" value="${esc(state.apiBaseUrl)}" placeholder="http://localhost:8000" autocomplete="url" spellcheck="false" />
+            <button class="button button-gold button-small" type="button" data-action="test-api">Test and save address</button>
+          </div>
+          <p id="service-connection-status" class="connection-result" data-state="idle" role="status" aria-live="polite">${initialConnectionStatus}</p>
+          <p class="connection-help">The test checks the service health endpoint and saves the address only after a successful response. The backend must allow this website's exact origin in its CORS settings.</p>
+        </div>
+      </section>
+      <section class="connection-row" aria-labelledby="connection-student-title">
+        <div class="connection-copy">
+          <h2 id="connection-student-title">Student access</h2>
+          <p>Students join with an invitation from their class. They do not need the service address or a separate account.</p>
+        </div>
+        <div class="connection-detail">
+          <p>Open an invitation to join a class or verify an invitation already shared with you.</p>
+          <button class="inline-link connection-invite-link" type="button" data-action="join-open">Open class invitation</button>
+        </div>
+      </section>
+      ${state.classInfo ? `<section class="connection-row" aria-labelledby="connection-current-class-title"><div class="connection-copy"><h2 id="connection-current-class-title">Current class</h2><p>Leave this class on this browser. This clears its saved invitation from this device; it does not delete the shared class or recordings.</p></div><div class="connection-detail"><button class="inline-link" type="button" data-action="leave-class">Leave this class</button></div></section>` : ''}
+    </div>`;
+}
+let modalOpener = null;
+function showModal(kind) {
+  if (!state.currentModal) modalOpener = document.activeElement;
+  state.currentModal = kind;
+  const modal = $('#modal');
+  const title = $('#modal-title');
+  const eyebrow = $('#modal-eyebrow');
+  const body = $('#modal-body');
+  if (kind === 'start') {
+    title.textContent = 'Try Lectio';
+    eyebrow.textContent = 'GET STARTED';
+    if (!isApiMode()) {
+      body.innerHTML = `<div class="service-notice" role="status"><p class="service-state-kicker">CLASS CONNECTION</p><strong>Connect Lectio to your class.</strong><p>The shared class service is not available at this address yet. Once it is connected, you can join with your class invitation or create a course. You will not need a separate account.</p><button type="button" class="service-text-link" data-action="modal-settings">Connection details <span aria-hidden="true">↗</span></button></div>`;
+    } else {
+      body.innerHTML = `<div class="start-options"><button type="button" class="button button-gold" data-action="start-join">Join a class <span>↗</span></button><button type="button" class="button button-quiet" data-action="start-create">Create a class <span>＋</span></button><p class="modal-foot">Use your class invitation or create a course workspace. There is no separate account signup.</p></div>`;
+    }
+  } else if (kind === 'app-status') {
+    title.textContent = 'Lectio mobile app';
+    eyebrow.textContent = 'MOBILE APP';
+    body.innerHTML = `<div class="app-status-content"><p>A Lectio mobile app is planned. There is no Android or iOS app to install yet.</p><p>The web version works in your phone browser today. Use your class invitation to open your lectures.</p><button type="button" class="button button-gold" data-action="start-open">Try on web</button></div>`;
+  } else if (kind === 'join') {
+    title.textContent = 'Join a class';
+    eyebrow.textContent = 'CLASS INVITATION';
+    const fromHash = new URLSearchParams(location.hash.slice(1)).get('token') || '';
+    if (!isApiMode()) {
+      body.innerHTML = `<div class="service-notice" role="status"><strong>Class invitations cannot be checked at this address yet.</strong><p>The shared Lectio service has not been connected. Ask the person maintaining this site to complete the connection. You do not need to create an account.</p><button type="button" class="service-text-link" data-action="modal-settings">Connection details <span aria-hidden="true">↗</span></button></div><p class="modal-foot">Your class invitation will work here once the shared service is connected.</p>`;
+    } else {
+      body.innerHTML = `<form class="modal-form" id="join-form"><label><span class="field-label">Class invitation</span><input class="input" id="join-token" required value="${esc(fromHash)}" placeholder="Paste the invitation shared by your class" autocomplete="off"/></label><label><span class="field-label">Your name</span><input class="input" id="join-name" required value="${esc(state.memberName)}" placeholder="Your name as classmates will see it"/></label><button class="button button-gold" type="submit">Join class <span>↗</span></button></form><p class="modal-foot">Your class invitation provides access. There is no separate account to create.</p>`;
+    }
+  } else if (kind === 'create') {
+    title.textContent = 'Create a class';
+    eyebrow.textContent = 'START A COURSE';
+    if (!isApiMode()) {
+      body.innerHTML = `<div class="service-notice" role="status"><strong>This site cannot create a shared class yet.</strong><p>The class service has not been connected, so a class created here would not be visible to students. Ask the person maintaining Lectio to complete the connection.</p><button type="button" class="service-text-link" data-action="modal-settings">Connection details <span aria-hidden="true">↗</span></button></div><p class="modal-foot">Once connected, a class representative can create the course and share its invitation. Students do not need separate accounts.</p>`;
+    } else {
+      body.innerHTML = `<form class="modal-form" id="create-form"><label><span class="field-label">Course code</span><input class="input" id="create-code" required placeholder="Enter course code" maxlength="32"/></label><label><span class="field-label">Course title</span><input class="input" id="create-title" required placeholder="Enter course title" maxlength="100"/></label><label><span class="field-label">Your display name</span><input class="input" id="create-name" required value="${esc(state.memberName)}" maxlength="60"/></label><button class="button button-gold" type="submit">Create class <span>↗</span></button></form><p class="modal-foot">Your class will have one invitation token. Share it only with students who should be able to access this course.</p>`;
+    }
+  } else if (kind === 'lecture') {
+    title.textContent = 'Add a lecture';
+    eyebrow.textContent = 'NEW LECTURE';
+    body.innerHTML = `<form class="modal-form" id="lecture-form"><label><span class="field-label">Lecture title</span><input class="input" id="lecture-title" required placeholder="Enter the lecture title" maxlength="120"/></label><label><span class="field-label">Lecture date</span><input class="input" id="lecture-date" type="date" required value="${new Date().toISOString().slice(0,10)}"/></label><button class="button button-gold" type="submit">Create lecture <span>↗</span></button></form><p class="modal-foot">Same-lecture recordings are grouped manually. Lectio will not guess duplicates or merge lectures.</p>`;
+  }
+  modal.hidden = false;
+  setTimeout(() => $('#modal input')?.focus(), 30);
+}
+function closeModal() {
+  $('#modal').hidden = true;
+  state.currentModal = null;
+  if (modalOpener && modalOpener.isConnected) modalOpener.focus();
+  modalOpener = null;
+}
+// Escape closes the dialog and Tab stays inside it while it is open.
+document.addEventListener('keydown', (event) => {
+  const modal = $('#modal');
+  if (!modal || modal.hidden) return;
+  if (event.key === 'Escape') { event.preventDefault(); closeModal(); return; }
+  if (event.key !== 'Tab') return;
+  const focusable = $$('button:not([disabled]), input:not([disabled]), select, textarea, a[href]', modal).filter((node) => node.offsetParent !== null);
+  if (!focusable.length) return;
+  const first = focusable[0], last = focusable[focusable.length - 1];
+  if (event.shiftKey && document.activeElement === first) { event.preventDefault(); last.focus(); }
+  else if (!event.shiftKey && document.activeElement === last) { event.preventDefault(); first.focus(); }
+  else if (!modal.contains(document.activeElement)) { event.preventDefault(); first.focus(); }
+});
+async function createClass(form) {
+  const courseCode = $('#create-code')?.value.trim() || '';
+  const title = $('#create-title')?.value.trim() || '';
+  const displayName = $('#create-name')?.value.trim() || '';
+  if (!courseCode || !title || !displayName) return;
+  if (!isApiMode()) {
+    showInlineError('Lectio cannot create a shared class on this installation yet. Ask the person maintaining Lectio to connect the class service, then try again.');
+    return;
+  }
+  state.memberName = displayName;
+  localStorage.setItem(STORE.name, displayName);
+  try {
+    const result = await apiRequest('/v1/classes', { method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify({ courseCode, title, createdByDisplayName: displayName }), noInviteToken:true });
+    state.classInfo = result.class;
+    state.token = result.class.inviteToken;
+    localStorage.setItem(STORE.classId, state.classInfo.id);
+    state.lecture = null;
+    localStorage.setItem(STORE.token, state.token);
+    state.localLectures = [];
+    state.remoteLectures = [];
+    state.extraRecordings = [];
+    state.extraPhotos = [];
+    closeModal();
+    setView('workspace');
+    toast('Your class is ready. Share its invitation with classmates.');
+  } catch (error) { showInlineError(error.message); }
+}
+async function joinClass() {
+  const token = $('#join-token').value.trim();
+  const displayName = $('#join-name').value.trim();
+  if (!token || !displayName) return;
+  state.memberName = displayName;
+  localStorage.setItem(STORE.name, displayName);
+  try {
+    if (isApiMode()) {
+      const result = await apiRequest('/v1/classes/join', { method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify({ inviteToken: token, displayName }), noInviteToken:true });
+      state.classInfo = result.class;
+      state.token = token;
+      localStorage.setItem(STORE.classId, state.classInfo.id);
+          const data = await apiRequest(`/v1/classes/${encodeURIComponent(state.classInfo.id)}`);
+      state.remoteLectures = data.lectures || [];
+      state.localLectures = [];
+      state.extraRecordings = [];
+      state.extraPhotos = [];
+      const first = data.lectures?.[0];
+      if (first) {
+        const full = await apiRequest(`/v1/lectures/${encodeURIComponent(first.id)}`);
+        state.lecture = full.lecture;
+      } else state.lecture = null;
+      state.selectedRecordingId = state.lecture?.selection?.recordingId || null;
+    } else {
+      throw new Error('Class invitations cannot be checked because the shared Lectio service is not connected. Ask the person maintaining this Lectio installation to complete the connection.');
+    }
+    localStorage.setItem(STORE.token, token);
+    closeModal();
+    history.replaceState(null, '', location.pathname + location.search);
+    setView('workspace');
+    toast('Your class is open.');
+  } catch (error) { showInlineError(error.message); }
+}
+async function restoreSavedClass() {
+  if (!isApiMode() || !state.token || !state.memberName || initialToken) return;
+  try {
+    let classId = localStorage.getItem(STORE.classId) || '';
+    if (classId) {
+      const saved = await apiRequest(`/v1/classes/${encodeURIComponent(classId)}`);
+      state.classInfo = saved.class;
+      state.remoteLectures = saved.lectures || [];
+    } else {
+      const joined = await apiRequest('/v1/classes/join', {
+        method:'POST',
+        headers:{'Content-Type':'application/json'},
+        body:JSON.stringify({ inviteToken:state.token, displayName:state.memberName }),
+        noInviteToken:true
+      });
+      state.classInfo = joined.class;
+      classId = state.classInfo.id;
+      localStorage.setItem(STORE.classId, classId);
+      const workspace = await apiRequest(`/v1/classes/${encodeURIComponent(classId)}`);
+      state.remoteLectures = workspace.lectures || [];
+    }
+    state.localLectures = [];
+    state.extraRecordings = [];
+    state.extraPhotos = [];
+    state.lecture = null;
+    if (state.remoteLectures.length) {
+      const first = await apiRequest(`/v1/lectures/${encodeURIComponent(state.remoteLectures[0].id)}`);
+      state.lecture = first.lecture;
+    }
+    state.selectedRecordingId = state.lecture?.selection?.recordingId || null;
+    state.view = 'workspace';
+    render();
+  } catch (error) {
+    if (error.status === 401) {
+      state.token = '';
+      localStorage.removeItem(STORE.token);
+      localStorage.removeItem(STORE.classId);
+      toast('Your saved class invitation is no longer valid. Join again with a current invitation.');
+    } else {
+      toast('Your saved class could not be reopened. Check the connection and try again.');
+    }
+  }
+}
+
+async function createLecture() {
+  if (!isApiMode()) {
+    showInlineError('Join your class through the shared Lectio service before creating a lecture.');
+    return;
+  }
+  const title = $('#lecture-title').value.trim();
+  const lectureDate = $('#lecture-date').value;
+  if (!title || !lectureDate) return;
+  try {
+    let lecture;
+    if (isApiMode()) {
+      const result = await apiRequest(`/v1/classes/${encodeURIComponent(state.classInfo.id)}/lectures`, { method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({ title, lectureDate }) });
+      lecture = result.lecture;
+    }
+    releaseMediaUrls();
+    state.lecture = lecture;
+    const summary = { id:lecture.id, title:lecture.title, lectureDate:lecture.lectureDate, status:lecture.status, revision:lecture.revision, recordings:lecture.recordings || [] };
+    if (isApiMode()) {
+      state.remoteLectures = [summary, ...state.remoteLectures.filter((row) => row.id !== lecture.id)];
+    }
+    state.extraRecordings = [];
+    state.extraPhotos = [];
+    state.selectedRecordingId = null;
+    closeModal();
+    setView('capture');
+    toast('Lecture created. Add a consented recording to continue.');
+  } catch (error) { showInlineError(error.message); }
+}
+function showInlineError(message) {
+  const modal = $('#modal');
+  const target = modal && !modal.hidden
+    ? $('#modal-body')
+    : $('#capture-message') || $('#workspace-view');
+  if (!target || target.hidden) return toast(message);
+  target.querySelectorAll('[data-inline-error]').forEach((node) => node.remove());
+  const node = document.createElement('div');
+  node.className = 'error-line';
+  node.dataset.inlineError = 'true';
+  node.setAttribute('role', 'alert');
+  node.textContent = message;
+  target.prepend(node);
+  node.scrollIntoView({ block: 'nearest', behavior: matchMedia('(prefers-reduced-motion: reduce)').matches ? 'auto' : 'smooth' });
+}
+async function validateAudioFile(file) {
+  const allowed = ['audio/mp4','audio/mpeg','audio/wav','audio/x-wav','audio/webm','audio/ogg','video/mp4'];
+  const ext = file.name.split('.').pop().toLowerCase();
+  const extAllowed = ['m4a','mp4','mp3','wav','webm','ogg','oga'].includes(ext);
+  if (!allowed.includes(file.type) && !extAllowed) throw new Error('Unsupported audio type. Use M4A, MP4, MP3, WAV, WebM or OGG.');
+  if (file.size > MAX_AUDIO_BYTES) throw new Error(`This file is ${formatBytes(file.size)}. The limit is ${formatBytes(MAX_AUDIO_BYTES)} per recording.`);
+  const objectUrl = URL.createObjectURL(file);
+  try {
+    const duration = await new Promise((resolve, reject) => {
+      const audio = new Audio();
+      audio.preload = 'metadata';
+      audio.onloadedmetadata = () => {
+        // Browser-made WebM has no duration in its header. The service measures it, so do not block here.
+        resolve(Number.isFinite(audio.duration) && audio.duration > 0 ? audio.duration : null);
+      };
+      audio.onerror = () => reject(new Error('The browser could not read this audio file.'));
+      audio.src = objectUrl;
+    });
+    return duration;
+  } finally { URL.revokeObjectURL(objectUrl); }
+}
+function uploadKey(file) {
+  return `lectio.upload.${state.lecture.id}.${file.name}.${file.size}.${file.lastModified || 0}`;
+}
+function setUploadStatus(message) {
+  state.uploadStatus = message;
+  const node = $('#upload-status');
+  if (node) node.textContent = message;
+}
+const wait = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+// Sends a large file in parts. A dropped connection resumes from the last byte the service has,
+// and choosing the same file again later picks the upload up where it stopped.
+async function uploadAudioChunked(file) {
+  const lectureId = encodeURIComponent(state.lecture.id);
+  const key = uploadKey(file);
+  let session = null;
+  const savedId = localStorage.getItem(key);
+  if (savedId) {
+    try {
+      const existing = (await apiRequest(`/v1/uploads/${encodeURIComponent(savedId)}`)).upload;
+      if (existing.sizeBytes === file.size) session = existing;
+    } catch { /* expired or gone: start a new one */ }
+    if (!session) localStorage.removeItem(key);
+  }
+  if (!session) {
+    session = (await apiRequest(`/v1/lectures/${lectureId}/uploads`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ uploadedBy: state.memberName, fileName: file.name, sizeBytes: file.size })
+    })).upload;
+    localStorage.setItem(key, session.id);
+  }
+  const uploadPath = `/v1/uploads/${encodeURIComponent(session.id)}`;
+  const chunk = session.chunkBytes || CHUNKED_UPLOAD_FROM_BYTES;
+  let offset = session.receivedBytes || 0;
+  let failures = 0;
+  while (offset < file.size) {
+    setUploadStatus(`Uploading ${file.name}: ${Math.floor((offset / file.size) * 100)}% (${formatBytes(offset)} of ${formatBytes(file.size)}). Keep this page open.`);
+    const end = Math.min(file.size, offset + chunk);
+    try {
+      const response = await apiRequest(`${uploadPath}?offset=${offset}`, {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/octet-stream' },
+        body: file.slice(offset, end)
+      });
+      offset = response.upload.receivedBytes;
+      failures = 0;
+    } catch (error) {
+      const transient = error.code === 'connection_lost' || error.status >= 500 || error.code === 'upload_offset_mismatch';
+      if (!transient || ++failures > 6) {
+        if (error.status === 404) localStorage.removeItem(key);
+        throw error;
+      }
+      setUploadStatus(`Connection problem. Retrying (${failures} of 6)...`);
+      await wait(Math.min(1500 * 2 ** failures, 20000));
+      try { offset = (await apiRequest(uploadPath)).upload.receivedBytes; } catch { /* retry the same offset */ }
+    }
+  }
+  setUploadStatus('Upload received. Checking the audio...');
+  try {
+    const done = await apiRequest(`${uploadPath}/complete`, { method: 'POST' });
+    return done.recording;
+  } finally {
+    localStorage.removeItem(key);
+  }
+}
+async function addAudioFile(file, duration) {
+  if (!isApiMode()) throw new Error('Join your connected class before adding a recording. The class service is not connected, so uploads cannot be shared yet.');
+  if (allRecordings().length >= 3) throw new Error('This lecture has reached the limit of 3 recordings.');
+  if (state.uploading) throw new Error('An upload is already in progress.');
+  state.uploading = true;
+  try {
+    let recording;
+    if (file.size > CHUNKED_UPLOAD_FROM_BYTES) {
+      recording = await uploadAudioChunked(file);
+    } else {
+      setUploadStatus(`Uploading ${file.name}...`);
+      const form = new FormData();
+      form.append('file', file, file.name);
+      form.append('uploadedBy', state.memberName);
+      recording = (await apiRequest(`/v1/lectures/${encodeURIComponent(state.lecture.id)}/recordings`, { method:'POST', body:form })).recording;
+    }
+    state.lecture.recordings = [...state.lecture.recordings, recording];
+    setUploadStatus('');
+    state.uploading = false;
+    render();
+    toast('Recording added to the class.');
+  } catch (error) {
+    state.uploading = false;
+    setUploadStatus('');
+    throw error;
+  }
+}
+async function addPhotoFile(file) {
+  if (!file) return;
+  if (!isApiMode()) throw new Error('Join a connected class before adding board photos. This class is not connected.');
+  if (!$('#consent-check')?.checked) throw new Error('Confirm that you have permission to share the recording and photo first.');
+  if (!['image/jpeg','image/png','image/webp'].includes(file.type)) throw new Error('Use a JPEG, PNG or WebP photo.');
+  if (file.size > MAX_PHOTO_BYTES) throw new Error(`This photo is ${formatBytes(file.size)}. The limit is ${formatBytes(MAX_PHOTO_BYTES)}.`);
+  const timeValue = $('#photo-time').value.trim();
+  if (!timeValue) throw new Error('Add a photo timestamp in seconds, mm:ss or h:mm:ss.');
+  let timestampSec;
+  if (/^\d+(\.\d+)?$/.test(timeValue)) timestampSec = Number(timeValue);
+  else if (/^\d+:\d{2}:\d{2}$/.test(timeValue)) { const [h,m,sec] = timeValue.split(':').map(Number); if (m >= 60 || sec >= 60) throw new Error('In h:mm:ss format, minutes and seconds must be below 60.'); timestampSec = h * 3600 + m * 60 + sec; }
+  else if (/^\d+:\d{2}$/.test(timeValue)) { const [m,s] = timeValue.split(':').map(Number); if (s >= 60) throw new Error('In mm:ss format, seconds must be below 60.'); timestampSec = m * 60 + s; }
+  else throw new Error('Timestamp must be seconds, mm:ss or h:mm:ss.');
+  if (!Number.isFinite(timestampSec) || timestampSec < 0) throw new Error('Photo timestamp must be 0 or more.');
+  const form = new FormData();
+  form.append('file', file, file.name);
+  form.append('timestampSec', String(timestampSec));
+  form.append('caption', $('#photo-caption').value.trim());
+  const response = await apiRequest(`/v1/lectures/${encodeURIComponent(state.lecture.id)}/photos`, { method:'POST', body:form });
+  state.lecture.photos = [...(state.lecture.photos || []), response.photo];
+  render();
+  toast('Board photo added to the class.');
+}
+function startRecording() {
+  if (!isApiMode()) return toast('Join a connected class before recording. This class is not connected.');
+  if (!$('#consent-check')?.checked) return toast('Please confirm permission before recording.');
+  if (!canRecord()) return toast('Recording is unavailable. Use Upload instead.');
+  if (allRecordings().length >= 3) return toast('This lecture has reached the limit of 3 recordings.');
+  navigator.mediaDevices.getUserMedia({ audio: { echoCancellation:true, noiseSuppression:true, autoGainControl:true } }).then((stream) => {
+    const mimeType = supportedMime();
+    const recorder = new MediaRecorder(stream, { ...(mimeType ? { mimeType } : {}), audioBitsPerSecond: RECORDING_BITS_PER_SECOND });
+    const chunks = [];
+    state.recordBytes = 0;
+    recorder.ondataavailable = (event) => {
+      if (!event.data.size) return;
+      chunks.push(event.data);
+      state.recordBytes += event.data.size;
+      if (state.recordBytes > MAX_AUDIO_BYTES * 0.95 && recorder.state !== 'inactive') {
+        toast('This recording reached the size limit, so Lectio stopped it. Your recording so far will be added.');
+        recorder.stop();
+      }
+    };
+    recorder.onerror = () => toast('The browser could not continue recording.');
+    recorder.onstop = async () => {
+      stream.getTracks().forEach((track) => track.stop());
+      clearInterval(state.recordElapsedTimer);
+      state.recordElapsedTimer = null;
+      releaseWakeLock();
+      const duration = (Date.now() - state.recordStartedAt) / 1000;
+      const blob = new Blob(chunks, { type: recorder.mimeType || mimeType });
+      state.recording = null;
+      if (blob.size > MAX_AUDIO_BYTES) { render(); return toast(`The recording is ${formatBytes(blob.size)}, over the ${formatBytes(MAX_AUDIO_BYTES)} limit.`); }
+      const ext = (blob.type.includes('mp4') ? 'm4a' : blob.type.includes('ogg') ? 'ogg' : 'webm');
+      const file = new File([blob], `lectio-recording-${new Date().toISOString().replace(/[:.]/g,'-')}.${ext}`, { type:blob.type });
+      try { await addAudioFile(file, duration); } catch (error) { toast(error.message); }
+    };
+    state.recording = recorder;
+    state.recordStartedAt = Date.now();
+    recorder.start(1000);
+    render();
+    requestWakeLock();
+    state.recordElapsedTimer = setInterval(() => {
+      const label = $('#record-start span');
+      if (label) label.textContent = `Recording ${formatTime((Date.now() - state.recordStartedAt) / 1000)}`;
+    }, 1000);
+    toast('Recording started. Keep this page open and your screen on until you press Stop.');
+  }).catch((error) => toast(error.name === 'NotAllowedError' ? 'Microphone permission was not granted. Use Upload instead.' : `Microphone unavailable: ${error.message}`));
+}
+async function requestWakeLock() {
+  try { state.wakeLock = await navigator.wakeLock?.request('screen'); } catch { state.wakeLock = null; }
+}
+function releaseWakeLock() {
+  try { state.wakeLock?.release(); } catch { /* already released */ }
+  state.wakeLock = null;
+}
+window.addEventListener('beforeunload', (event) => {
+  if (state.recording || state.uploading) { event.preventDefault(); event.returnValue = ''; }
+});
+function stopRecording() {
+  if (state.recording && state.recording.state !== 'inactive') state.recording.stop();
+}
+async function processLecture(reprocess = false) {
+  if (!isApiMode()) {
+    const message = 'Lectio is not connected to its class service. Connect the service before processing recordings.';
+    state.lecture.error = { code:'backend_not_configured', message, retryable:false };
+    setView('capture');
+    toast('Connect the class service before processing this recording.');
+    return;
+  }
+  const hasAny = allRecordings().length > 0;
+  if (!hasAny) return toast('Add at least one recording first.');
+  const recordingId = state.selectedRecordingId || undefined;
+  state.lecture.error = null;
+  try {
+    const body = recordingId ? JSON.stringify({ recordingId }) : JSON.stringify({});
+    const result = await apiRequest(`/v1/lectures/${encodeURIComponent(state.lecture.id)}/${reprocess ? 'reprocess' : 'process'}`, { method:'POST', headers:{'Content-Type':'application/json'}, body });
+    state.lecture.job = result.job;
+    state.lecture.status = 'processing';
+    render();
+    await pollJob();
+  } catch (error) {
+    state.lecture.error = { code:error.code || 'request_failed', message:error.message, retryable:error.status >= 500 };
+    render();
+    toast(error.message);
+  }
+}
+async function refreshLectureStatus() {
+  if (!isApiMode()) return toast('Open a connected class before refreshing its lecture status.');
+  try {
+    const fresh = await apiRequest(`/v1/lectures/${encodeURIComponent(state.lecture.id)}`);
+    state.lecture = fresh.lecture;
+    render();
+    toast(state.lecture.job?.status === 'running' ? 'The class service is still preparing this lecture.' : state.lecture.job?.status === 'failed' ? (state.lecture.job.error?.message || 'The last processing attempt failed.') : 'Lecture status refreshed.');
+  } catch (error) {
+    toast(error.message);
+  }
+}
+async function pollJob() {
+  const id = state.lecture.id;
+  let failures = 0;
+  while (true) {
+    let data;
+    try {
+      data = await apiRequest(`/v1/lectures/${encodeURIComponent(id)}/job`);
+      failures = 0;
+    } catch (error) {
+      // A long lecture can take many minutes. Ride out short network drops and server restarts.
+      if ((error.code === 'connection_lost' || error.status >= 500) && ++failures <= 30) {
+        await new Promise((resolve) => setTimeout(resolve, 4000));
+        continue;
+      }
+      throw error;
+    }
+    state.lecture.job = data.job;
+    state.lastJobPoll = new Date().toISOString();
+    render();
+    if (data.job.status === 'succeeded' || data.job.status === 'failed') break;
+    await new Promise((resolve) => setTimeout(resolve, 2000));
+  }
+  const fresh = await apiRequest(`/v1/lectures/${encodeURIComponent(id)}`);
+  state.lecture = fresh.lecture;
+  if (state.lecture.job?.status === 'failed') toast(state.lecture.job.error?.message || 'Processing failed.');
+  else toast(`Revision ${state.lecture.revision} is now published.`);
+  render();
+}
+function audioAssetId(variant = state.audioVariant) {
+  const cleanup = state.lecture?.cleanup || {};
+  if (variant === 'cleaned') return cleanup.cleanedAudioAssetId || null;
+  return cleanup.originalAudioAssetId || currentPublishedRecording()?.audioAssetId || null;
+}
+async function loadLectureAudio({ variant = state.audioVariant, seekTo = null, play = false } = {}) {
+  if (!isApiMode()) throw new Error('Connect to the shared class service before listening to this recording.');
+  const assetId = audioAssetId(variant);
+  if (!assetId) throw new Error(variant === 'cleaned' ? 'A noise-reduced recording is not available for this lecture.' : 'The published audio source is not available yet.');
+  if (!state.audioObjectUrl || state.audioVariant !== variant) {
+    if (state.audioObjectUrl) URL.revokeObjectURL(state.audioObjectUrl);
+    state.audioObjectUrl = await apiMedia(assetId);
+    state.audioVariant = variant;
+    render();
+  }
+  const player = $('#lecture-audio');
+  state.audioElement = player;
+  if (!player) throw new Error('The audio player could not be opened. Reopen the notes and try again.');
+  if (seekTo !== null && Number.isFinite(Number(seekTo))) {
+    if (player.readyState < 1) {
+      await new Promise((resolve, reject) => {
+        const done = () => { cleanup(); resolve(); };
+        const fail = () => { cleanup(); reject(new Error('The recording metadata could not be loaded.')); };
+        const cleanup = () => { player.removeEventListener('loadedmetadata', done); player.removeEventListener('error', fail); };
+        player.addEventListener('loadedmetadata', done, { once:true });
+        player.addEventListener('error', fail, { once:true });
+      });
+    }
+    player.currentTime = Math.max(0, Number(seekTo));
+  }
+  if (play) await player.play();
+}
+async function activateSource(segmentId) {
+  const segment = getSegment(segmentId);
+  if (!segment) return;
+  state.activeSegmentId = segmentId;
+  render();
+  try { await loadLectureAudio({ seekTo: segment.startSec, play:true }); }
+  catch (error) { toast(error.message || 'The source recording could not be played.'); }
+  setTimeout(() => document.getElementById(`timeline-segment-${segmentId}`)?.scrollIntoView({ behavior:'smooth', block:'center' }), 40);
+}
+async function activatePhoto(photoId) {
+  const photo = allPhotos().find((item) => item.id === photoId);
+  if (!photo) return;
+  state.activePhotoId = photoId;
+  if (photo.blob && !state.mediaUrls.has(photo.id)) state.mediaUrls.set(photo.id, URL.createObjectURL(photo.blob));
+  if (isApiMode() && !photo.blob && !state.mediaUrls.has(photo.id)) {
+    try {
+      const url = await apiMedia(photo.imageAssetId);
+      state.mediaUrls.set(photo.id, url);
+    } catch (error) { render(); return toast(error.message); }
+  }
+  render();
+  try { await loadLectureAudio({ seekTo: photo.timestampSec, play:true }); }
+  catch (error) { if (photo.timestampSec != null) toast(`Photo opened. ${error.message}`); }
+  setTimeout(() => document.getElementById(`timeline-photo-${photoId}`)?.scrollIntoView({ behavior:'smooth', block:'center' }), 40);
+}
+function answerQuestion(questionId, choiceId) {
+  if (state.answers[questionId]) return;
+  state.answers[questionId] = choiceId;
+  render();
+}
+async function copyInvite() {
+  if (!isApiMode()) return toast('Open your connected class before sharing an invitation. This class has no class invitation.');
+  const token = state.token || state.classInfo?.inviteToken || '';
+  const url = `${location.origin}${location.pathname}#token=${encodeURIComponent(token)}`;
+  try {
+    if (!navigator.clipboard?.writeText) throw new Error('Clipboard permission is unavailable.');
+    await navigator.clipboard.writeText(url);
+    toast('Invite link copied.');
+  } catch {
+    const copied = window.prompt('Copy this class invite link:', url);
+    if (!copied) toast('Invite link is ready to copy from the prompt.');
+  }
+}
+function leaveClass() {
+  releaseMediaUrls();
+  state.token = '';
+  state.classInfo = null;
+  state.lecture = null;
+  state.remoteLectures = [];
+  state.localLectures = [];
+  state.extraRecordings = [];
+  state.extraPhotos = [];
+  state.selectedRecordingId = null;
+  localStorage.removeItem(STORE.token);
+  localStorage.removeItem(STORE.classId);
+  setView('landing');
+  toast('This browser has left the class. The shared class and its recordings have not been deleted.');
+}
+
+async function testApiService() {
+  const input = $('#api-base');
+  const status = $('#service-connection-status');
+  const button = $('[data-action="test-api"]');
+  const candidate = (input?.value || '').trim().replace(/\/+$/, '');
+  if (!status || !button) return;
+
+  if (!candidate) {
+    status.dataset.state = 'error';
+    status.textContent = 'Enter the class service address before testing the connection.';
+    input?.focus();
+    return;
+  }
+
+  let parsed;
+  try {
+    parsed = new URL(candidate);
+    if (!['http:', 'https:'].includes(parsed.protocol) || parsed.username || parsed.password || parsed.search || parsed.hash) {
+      throw new Error('Enter a valid service address using HTTP or HTTPS, without credentials or URL parameters.');
+    }
+  } catch (error) {
+    status.dataset.state = 'error';
+    status.textContent = error.message || 'Enter a valid service address, for example http://localhost:8000.';
+    return;
+  }
+
+  status.dataset.state = 'checking';
+  status.textContent = 'Checking the Lectio service…';
+  button.disabled = true;
+  const controller = new AbortController();
+  const timeout = setTimeout(() => controller.abort(), 10000);
+  try {
+    const response = await fetch(`${candidate}/health`, {
+      method: 'GET',
+      headers: { Accept: 'application/json' },
+      cache: 'no-store',
+      signal: controller.signal
+    });
+    if (!response.ok) throw new Error(`The service responded with HTTP ${response.status}.`);
+    let health;
+    try { health = await response.json(); }
+    catch { throw new Error('The address responded, but did not return a valid Lectio health response.'); }
+    if (health?.ok !== true) throw new Error('The address responded, but it is not reporting a healthy Lectio service.');
+
+    state.apiBaseUrl = candidate;
+    localStorage.setItem(STORE.api, candidate);
+    render();
+    const result = $('#service-connection-status');
+    if (result) {
+      result.dataset.state = 'success';
+      result.textContent = 'Connected. The Lectio class service passed its health check.';
+    }
+    toast('Lectio service connected and address saved.');
+  } catch (error) {
+    status.dataset.state = 'error';
+    status.textContent = error.name === 'AbortError'
+      ? 'The service check timed out. Confirm that the backend is running and try again.'
+      : error instanceof TypeError
+        ? 'The browser could not reach the service. Check the address, confirm the backend is running, and allow this website origin in CORS_ORIGINS.'
+        : error.message || 'The service check failed. Confirm the address and try again.';
+  } finally {
+    clearTimeout(timeout);
+    const currentButton = $('[data-action="test-api"]');
+    if (currentButton) currentButton.disabled = false;
+  }
+}
+
+function saveSettings() {
+  const api = $('#api-base')?.value.trim() || '';
+  state.apiBaseUrl = api.replace(/\/$/, '');
+  localStorage.setItem(STORE.api, state.apiBaseUrl);
+  toast(state.apiBaseUrl ? 'Service address saved. Open a class invitation to verify access.' : 'Service address cleared. Class actions are unavailable until a service is configured.');
+  render();
+}
+function saveToken() {
+  state.token = $('#invite-token')?.value.trim() || '';
+  localStorage.setItem(STORE.token, state.token);
+  toast('Invite token saved for this browser.');
+}
+function saveName() {
+  state.memberName = $('#display-name')?.value.trim() || state.memberName;
+  localStorage.setItem(STORE.name, state.memberName);
+  toast('Display name saved.');
+  render();
+}
+
+async function downloadStudyPack() {
+  if (!state.lecture || !state.lecture.export?.available) return toast('The study pack will be available after this lecture has been processed.');
+  if (!isApiMode()) return toast('Connect to the class service before downloading its study pack.');
+  const blob = await apiRequest(state.lecture.export.downloadPath);
+  const url = URL.createObjectURL(blob);
+  const link = document.createElement('a');
+  link.href = url;
+  link.download = `${state.lecture.courseCode.toLowerCase().replace(/[^a-z0-9]+/g,'-')}-study-pack.zip`;
+  document.body.append(link); link.click(); link.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 3000);
+  toast('Study pack downloaded from the class service.');
+}
+
+function wireDynamicInputs() {
+  const consent = $('#consent-check');
+  if (consent) consent.addEventListener('change', () => {
+    const busy = ['queued','running'].includes(state.lecture.job?.status);
+    const canShare = consent.checked && !state.recording && !busy && isApiMode();
+    const start = $('#record-start'); if (start) start.disabled = !canShare || !canRecord() || allRecordings().length >= 3;
+    const upload = $('#audio-upload'); if (upload) upload.disabled = !canShare || allRecordings().length >= 3;
+    const photo = $('#photo-upload'); if (photo) photo.disabled = !canShare;
+  });
+}
+
+const HERO_VIDEO_SOURCES = [
+  { file:'/videos/lectio-hero.mp4', poster:'/videos/posters/lectio-hero.jpg', title:'In the lecture hall' },
+  { file:'/videos/lectio-lecture.mp4', poster:'/videos/posters/lectio-lecture.jpg', title:'Following the lecturer' },
+  { file:'/videos/lectio-notes.mp4', poster:'/videos/posters/lectio-notes.jpg', title:'Keeping the important details' },
+  { file:'/videos/lectio-board.mp4', poster:'/videos/posters/lectio-board.jpg', title:'What happens at the board' },
+  { file:'/videos/lectio-study.mp4', poster:'/videos/posters/lectio-study.jpg', title:'Studying together' }
+];
+let heroVideos = [];
+let heroVideoIndex = 0;
+let heroVideoTimer = null;
+let heroVideoPaused = false;
+
+function heroMotionAllowed() {
+  return !matchMedia('(prefers-reduced-motion: reduce)').matches && !navigator.connection?.saveData;
+}
+function startHeroTimer() {
+  clearInterval(heroVideoTimer);
+  heroVideoTimer = null;
+  if (heroVideoPaused || !heroMotionAllowed() || heroVideos.length < 2) return;
+  heroVideoTimer = setInterval(() => moveHeroVideo(1), 7600);
+}
+function setHeroPaused(paused) {
+  heroVideoPaused = paused;
+  const video = $('#hero-video');
+  const toggle = $('#hero-video-toggle');
+  if (toggle) {
+    toggle.setAttribute('aria-pressed', String(paused));
+    toggle.setAttribute('aria-label', paused ? 'Play videos' : 'Pause videos');
+    const icon = $('span', toggle); if (icon) icon.innerHTML = paused ? '&#9654;' : '&#10074;&#10074;';
+  }
+  if (paused) { video?.pause(); clearInterval(heroVideoTimer); heroVideoTimer = null; }
+  else { video?.play().catch(() => {}); startHeroTimer(); }
+}
+// Hero clips are decorative and silent. They load only when the carousel is on screen,
+// and not at all when the visitor prefers reduced motion or has Data Saver on.
+function initHeroVideoCarousel() {
+  const panel = $('#hero-video-carousel');
+  if (!panel) return;
+  heroVideos = [...HERO_VIDEO_SOURCES];
+  const dots = $('#hero-video-dots');
+  dots.innerHTML = heroVideos.map((clip, index) => `<button type="button" data-action="video-select" data-index="${index}" aria-label="Show video ${index + 1}: ${esc(clip.title)}" aria-current="${index === 0 ? 'true' : 'false'}"><i aria-hidden="true"></i></button>`).join('');
+  if (!heroMotionAllowed()) {
+    heroVideoPaused = true;
+    setHeroPaused(true);
+    return;
+  }
+  const begin = () => { showHeroVideo(0); startHeroTimer(); };
+  if ('IntersectionObserver' in window) {
+    const observer = new IntersectionObserver((entries) => {
+      if (entries.some((entry) => entry.isIntersecting)) { observer.disconnect(); begin(); }
+    }, { rootMargin: '120px' });
+    observer.observe(panel);
+  } else begin();
+  panel.addEventListener('mouseenter', () => { clearInterval(heroVideoTimer); heroVideoTimer = null; });
+  panel.addEventListener('mouseleave', startHeroTimer);
+  panel.addEventListener('focusin', () => { clearInterval(heroVideoTimer); heroVideoTimer = null; });
+  panel.addEventListener('focusout', startHeroTimer);
+}
+function showHeroVideo(index) {
+  if (!heroVideos.length) return;
+  heroVideoIndex = (index + heroVideos.length) % heroVideos.length;
+  const clip = heroVideos[heroVideoIndex];
+  const video = $('#hero-video');
+  if (!video) return;
+  video.classList.remove('ready');
+  video.pause();
+  video.poster = clip.poster;
+  $('#hero-video-title').textContent = clip.title;
+  $$('#hero-video-dots button').forEach((button, i) => button.setAttribute('aria-current', i === heroVideoIndex ? 'true' : 'false'));
+  if (heroVideoPaused) return; // keep the poster; nothing downloads until the visitor presses play
+  video.src = clip.file;
+  video.onloadeddata = () => video.classList.add('ready');
+  video.onerror = () => {
+    heroVideos.splice(heroVideoIndex, 1);
+    if (heroVideos.length) showHeroVideo(heroVideoIndex % heroVideos.length);
+    else $('#hero-video-carousel').hidden = true;
+  };
+  video.load();
+  video.play().catch(() => {});
+}
+function moveHeroVideo(step) {
+  if (!heroVideos.length) return;
+  heroVideoPaused = false;
+  setHeroPaused(false);
+  showHeroVideo(heroVideoIndex + step);
+  startHeroTimer();
+}
+
+// Main interaction delegation.
+document.addEventListener('click', async (event) => {
+  const actionNode = event.target.closest('[data-action]');
+  if (!actionNode) return;
+  const action = actionNode.dataset.action;
+  try {
+    if (action === 'home') { setView('landing'); history.replaceState(null,'',location.pathname + location.search); }
+    else if (action === 'start-open') showModal('start');
+    else if (action === 'app-status') showModal('app-status');
+    else if (action === 'start-join') showModal('join');
+    else if (action === 'start-create') showModal('create');
+    else if (action === 'video-toggle') setHeroPaused(!heroVideoPaused);
+    else if (action === 'video-prev') moveHeroVideo(-1);
+    else if (action === 'video-next') moveHeroVideo(1);
+    else if (action === 'video-select') moveHeroVideo(Number(actionNode.dataset.index) - heroVideoIndex);
+    else if (action === 'modal-settings') { closeModal(); setView('settings'); }
+    else if (action === 'join-open') showModal('join');
+    else if (action === 'create-open') showModal('create');
+    else if (action === 'modal-close') closeModal();
+    else if (action === 'view') setView(actionNode.dataset.view);
+    else if (action === 'lecture-create') showModal('lecture');
+    else if (action === 'open-lecture') {
+      const id = actionNode.dataset.id;
+      if (isApiMode()) { const nextLecture = (await apiRequest(`/v1/lectures/${encodeURIComponent(id)}`)).lecture; if (state.lecture?.id !== nextLecture.id) releaseMediaUrls(); state.lecture = nextLecture; }
+      else if (state.lecture?.id !== id) throw new Error("We couldn't find that lecture. Open a class invitation to access shared course material.");
+      state.selectedRecordingId = state.lecture?.selection?.recordingId || null;
+      state.answers = {};
+      setView(state.lecture?.status === 'ready' ? 'notes' : 'capture');
+    }
+    else if (action === 'copy-invite') copyInvite();
+    else if (action === 'refresh-lecture') await refreshLectureStatus();
+    else if (action === 'record-start') startRecording();
+    else if (action === 'record-stop') stopRecording();
+    else if (action === 'process') processLecture(state.lecture.revision > 0);
+    else if (action === 'source') await activateSource(actionNode.dataset.segment);
+    else if (action === 'audio-load') await loadLectureAudio({ play:false });
+    else if (action === 'audio-variant') await loadLectureAudio({ variant:actionNode.dataset.variant, play:false });
+    else if (action === 'photo-source') await activatePhoto(actionNode.dataset.photo);
+    else if (action === 'answer') answerQuestion(actionNode.dataset.question, actionNode.dataset.choice);
+    else if (action === 'download-pack') await downloadStudyPack();
+    else if (action === 'recording-listen') await loadRecordingPreview(actionNode.dataset.recordingId);
+    else if (action === 'save-api') saveSettings();
+    else if (action === 'test-api') await testApiService();
+    else if (action === 'leave-class') leaveClass();
+    else if (action === 'save-token') saveToken();
+    else if (action === 'save-name') saveName();
+    else if (action === 'menu-toggle') $('.coco-nav')?.classList.toggle('open');
+  } catch (error) { toast(error.message || 'Something went wrong.'); }
+});
+
+document.addEventListener('submit', async (event) => {
+  if (event.target.id === 'create-form') { event.preventDefault(); await createClass(event.target); }
+  if (event.target.id === 'join-form') { event.preventDefault(); await joinClass(); }
+  if (event.target.id === 'lecture-form') { event.preventDefault(); await createLecture(); }
+});
+document.addEventListener('change', async (event) => {
+  if (event.target.id === 'audio-upload') {
+    const file = event.target.files?.[0]; if (!file) return;
+    if (!$('#consent-check')?.checked) { toast('Please confirm permission before uploading.'); event.target.value=''; return; }
+    try { const duration = await validateAudioFile(file); await addAudioFile(file,duration); }
+    catch (error) { toast(error.message); }
+    event.target.value = '';
+  }
+  if (event.target.id === 'photo-upload') {
+    const file = event.target.files?.[0]; if (!file) return;
+    if (!$('#consent-check')?.checked) {
+      toast('Please confirm permission before uploading.');
+      event.target.value = '';
+      return;
+    }
+    try { await addPhotoFile(file); } catch (error) { toast(error.message); }
+    event.target.value = '';
+  }
+  if (event.target.name === 'recording-choice') {
+    state.selectedRecordingId = event.target.value;
+    toast('New source selected. Use Reprocess to publish notes from it.');
+    render();
+  }
+});
+
+// A shared invite fragment pre-fills the join form. It never exposes the token to a server URL.
+const initialToken = new URLSearchParams(location.hash.slice(1)).get('token');
+if (initialToken) {
+  showModal('join');
+  const input = $('#join-token'); if (input) input.value = initialToken;
+}
+
+// Gentle parallax, with no scroll hijack and a reduced-motion fallback.
+if (!matchMedia('(prefers-reduced-motion: reduce)').matches) {
+  let scheduled = false;
+  window.addEventListener('scroll', () => {
+    if (scheduled) return;
+    scheduled = true;
+    requestAnimationFrame(() => {
+      const y = window.scrollY || 0;
+      $$('[data-parallax]').forEach((node) => { node.style.transform = `translate3d(0, ${Math.min(38,y * .075)}px, 0)`; });
+      scheduled = false;
+    });
+  }, { passive:true });
+}
+render();
+initHeroVideoCarousel();
+if (!initialToken) restoreSavedClass();
