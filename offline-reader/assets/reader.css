@@ -68,3 +68,37 @@ h1 { color:#252720; font-family:"Iowan Old Style",Georgia,serif; font-weight:500
 .reader-footer strong { color:#252720; }
 .empty { color:#6b6d64; }
 @media (prefers-reduced-motion: reduce) { html { scroll-behavior:auto; } * { animation-duration:.01ms !important; transition-duration:.01ms !important; } }
+
+/* Legibility: nothing under 14px, and the same typeface as the Lectio website when it is installed. */
+body { font-family:"Atkinson Hyperlegible Next","Atkinson Hyperlegible",ui-sans-serif,system-ui,-apple-system,"Segoe UI",Arial,sans-serif; font-size:18px; line-height:1.6; }
+.offline-state,.kicker { font-size:14px; letter-spacing:.06em; }
+.meta { font-size:16px; }
+.notice { font-size:16px; }
+.reader-audio p { font-size:16px; }
+.section-head { font-size:14px; }
+.note-no { font-size:14px; }
+.note p { font-size:17px; color:#3f413b; }
+.note ol { font-size:16px; }
+.source { font-size:14px; min-height:44px; padding:10px 0; }
+.segment { font-size:16px; min-height:44px; }
+.segment small { font-size:14px; letter-spacing:.02em; }
+.photo figcaption { font-size:14px; }
+.question h3 { font-size:18px; }
+.choice, .answer { font-size:16px; }
+.reader-footer { font-size:14px; }
+.empty { font-size:16px; }
+h1 { font-family:inherit; font-weight:700; }
+.note h2 { font-family:inherit; }
+.version-notice { border:1px solid #cfc7b2; border-left-width:4px; border-radius:6px; background:#fff; color:#20221e; padding:12px 16px; font-size:16px; margin:0 0 14px; }
+.version-notice[data-state="newer"] { border-left-color:#7d5607; background:#fbf1d4; font-weight:600; }
+.version-notice[data-state="current"] { border-left-color:#2f6a45; }
+.version-notice[data-state="unknown"] { border-left-color:#65675f; }
+.marker-tag { display:inline-block; padding:1px 10px; border:1px solid #7d5607; border-radius:999px; background:#fbf1d4; color:#5c3f00; font-size:14px; font-weight:700; margin-right:6px; }
+.segment.has-marker { border-left:3px solid #7d5607; background:rgba(197,141,22,.08); }
+.marker-note { display:block; margin-top:6px; color:#4a4c45; font-size:15px; }
+.marker-notice { margin-top:0; }
+
+/* Contrast and target size fixes. */
+.note-no { color:#7a5600; font-weight:700; }
+.wordmark { display:inline-flex; align-items:center; min-height:44px; }
+.segment small { color:#6f4c00; }

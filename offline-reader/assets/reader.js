@@ -11,6 +11,17 @@
   $('lecture-title').textContent = lecture.title || 'Untitled lecture';
   $('lecture-meta').textContent = [lecture.courseCode, lecture.lectureDate ? 'Date ' + lecture.lectureDate : '', 'Revision ' + (lecture.revision || 0)].filter(Boolean).join('. ');
   $('revision-label').textContent = 'Revision ' + (lecture.revision || 0);
+  var pack = lecture.pack || {};
+  var packRevision = Number(pack.revision != null ? pack.revision : lecture.revision) || 0;
+  $('pack-info').textContent = 'Saved version: revision ' + packRevision + (pack.publishedAt ? ', published ' + day(pack.publishedAt) : '') + (pack.builtAt ? '. Downloaded ' + day(pack.builtAt) : '') + '.';
+  var markerBySegment = {};
+  (lecture.markers || []).forEach(function (marker) { markerBySegment[marker.segmentId] = marker; });
+  if ((lecture.markers || []).length) {
+    var count = lecture.markers.length;
+    $('marker-notice').hidden = false;
+    $('marker-notice').textContent = count + (count === 1 ? ' passage is' : ' passages are') + ' marked as unclear because the audio was hard to hear. Check the recording before you rely on those lines.';
+  }
+  checkForNewerVersion();
   var selected = (lecture.recordings || []).find(function (r) { return r.id === (lecture.selection || {}).recordingId; });
   var audioPath = selected && selected.audioUrl && !selected.audioUrl.match(/^https?:|^\//) ? selected.audioUrl : null;
   if (audioPath) {
@@ -38,7 +49,12 @@
     return '<article class="note"><div class="note-no">' + String(index + 1).padStart(2,'0') + '</div><div><h2>' + escapeHtml(note.heading) + '</h2><p>' + escapeHtml(note.body) + '</p>' + steps + sources + '</div></article>';
   }).join('') : '<p class="empty">No published notes in this pack.</p>';
   var segments = lecture.transcript && lecture.transcript.segments || [];
-  $('transcript').innerHTML = segments.length ? segments.map(function (segment) { return '<button class="segment" data-id="' + escapeAttr(segment.id) + '"><small>' + time(segment.startSec) + ' to ' + time(segment.endSec) + '</small>' + escapeHtml(segment.text) + '</button>'; }).join('') : '<p class="empty">No transcript was included.</p>';
+  $('transcript').innerHTML = segments.length ? segments.map(function (segment) {
+    var marker = markerBySegment[segment.id];
+    var tag = marker ? '<span class="marker-tag">Unclear audio</span> ' : '';
+    var note = marker && marker.note ? '<span class="marker-note">Editor note: ' + escapeHtml(marker.note) + '</span>' : '';
+    return '<button class="segment' + (marker ? ' has-marker' : '') + '" data-id="' + escapeAttr(segment.id) + '"><small>' + time(segment.startSec) + ' to ' + time(segment.endSec) + '</small>' + tag + escapeHtml(segment.text) + note + '</button>';
+  }).join('') : '<p class="empty">No transcript was included.</p>';
   var photos = lecture.photos || [];
   $('photos').innerHTML = photos.length ? photos.map(function (photo) {
     var src = photo.imageUrl && !photo.imageUrl.match(/^https?:|^\//) ? photo.imageUrl : '';
@@ -52,6 +68,40 @@
     return '<article class="question"><h3>' + String(index + 1) + '. ' + escapeHtml(question.prompt) + '</h3>' + choices + '<p class="answer">Answer: ' + escapeHtml(answer ? answer.text : question.answerId) + '<br/><span>' + escapeHtml(question.explanation) + '</span></p>' + source + '</article>';
   }).join('') : '<p class="empty">No practice questions were included.</p>';
   document.addEventListener('click', function (event) { var button = event.target.closest('[data-id]'); if (button) jump(button.getAttribute('data-id')); });
+  // A saved pack cannot know about newer notes unless it can reach the service. It asks once when it
+  // opens, sends no credentials, and says plainly when it could not check.
+  function checkForNewerVersion() {
+    var box = $('version-notice');
+    function show(state, text) { box.setAttribute('data-state', state); box.textContent = text; }
+    var base = 'This pack is revision ' + packRevision + (pack.publishedAt ? ', published ' + day(pack.publishedAt) : '') + '.';
+    if (!pack.versionCheckUrl || typeof fetch !== 'function') {
+      show('unknown', base + ' This pack cannot check for a newer version. Open Lectio online to see the latest notes.');
+      return;
+    }
+    if (navigator.onLine === false) {
+      show('unknown', 'You are offline, so this pack cannot check for a newer version. ' + base);
+      return;
+    }
+    var controller = typeof AbortController === 'function' ? new AbortController() : null;
+    var timer = setTimeout(function () { if (controller) controller.abort(); }, 6000);
+    fetch(pack.versionCheckUrl, { cache: 'no-store', credentials: 'omit', signal: controller ? controller.signal : undefined })
+      .then(function (response) { if (!response.ok) throw new Error('bad status'); return response.json(); })
+      .then(function (latest) {
+        clearTimeout(timer);
+        var newest = Number(latest.revision) || 0;
+        if (newest > packRevision) show('newer', 'A newer version of these notes is available: revision ' + newest + (latest.publishedAt ? ', published ' + day(latest.publishedAt) : '') + '. You are reading revision ' + packRevision + '. Open Lectio online and download a new study pack to get it.');
+        else show('current', 'You have the latest version, revision ' + packRevision + '. Checked just now.');
+      })
+      .catch(function () {
+        clearTimeout(timer);
+        show('unknown', 'Lectio could not be reached, so this pack could not check for a newer version. ' + base);
+      });
+  }
+  function day(value) {
+    var date = new Date(value);
+    if (isNaN(date.getTime())) return '';
+    try { return date.toLocaleDateString(undefined, { day: 'numeric', month: 'short', year: 'numeric' }); } catch (error) { return date.toISOString().slice(0, 10); }
+  }
   function time(sec) { sec = Math.max(0, Math.floor(Number(sec) || 0)); return String(Math.floor(sec/60)).padStart(2,'0') + ':' + String(sec%60).padStart(2,'0'); }
   function escapeHtml(value) { return String(value == null ? '' : value).replace(/[&<>"']/g, function (ch) { return ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[ch]); }); }
   function escapeAttr(value) { return escapeHtml(value); }
