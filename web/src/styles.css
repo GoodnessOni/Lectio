@@ -1769,3 +1769,31 @@ label:has(> input[type="checkbox"]), label:has(> input[type="radio"]) { min-heig
   .rail-nav { flex-wrap: wrap; overflow-x: visible; }
   .rail-nav button { flex: 1 1 auto; justify-content: center; text-align: center; }
 }
+
+/* Subjects, roles and people (class > subject > lesson). */
+.role-pill { display: inline-flex; align-items: center; min-height: 28px; padding: 2px 12px; border: 1px solid var(--line-strong); border-radius: 999px; background: var(--white); color: var(--ink); font-size: var(--fs-xs); font-weight: 700; letter-spacing: .01em; }
+.role-pill[data-role="owner"] { border-color: var(--gold-deep); color: var(--gold-deep); }
+.role-pill[data-role="editor"] { border-color: var(--green); color: var(--green); }
+.rail-course .role-pill { margin-top: 10px; color: var(--ink); }
+.rail-course .role-pill[data-role="owner"] { color: var(--gold-deep); }
+.rail-course .role-pill[data-role="editor"] { color: var(--green); }
+.subject-list { display: grid; gap: 44px; }
+.subject-group .section-title { margin-bottom: 8px; align-items: center; }
+.subject-title { display: block; margin-top: 2px; color: var(--muted); font-size: var(--fs-sm); font-weight: 400; letter-spacing: 0; }
+.side-stack { display: grid; gap: 28px; }
+.role-note { border-left: 3px solid var(--gold-deep); background: var(--paper-2); padding: 14px 18px; border-radius: 0 8px 8px 0; }
+.role-note strong { display: block; font-size: var(--fs-base); }
+.role-note p { margin: 6px 0 0; color: var(--muted); font-size: var(--fs-sm); line-height: 1.6; }
+.people-layout { display: grid; grid-template-columns: minmax(0, 1.4fr) minmax(230px, .6fr); gap: clamp(32px, 5vw, 76px); align-items: start; }
+.people-list { list-style: none; margin: 0; padding: 0; border-top: 1px solid var(--line-strong); }
+.people-row { display: flex; align-items: center; justify-content: space-between; gap: 16px; padding: 16px 0; border-bottom: 1px solid var(--line); }
+.people-row strong { display: block; font-size: var(--fs-base); overflow-wrap: anywhere; }
+.people-row small { color: var(--muted); font-size: var(--fs-xs); }
+.role-select select { min-height: var(--tap); min-width: 140px; }
+.people-status { min-height: 1.6em; color: var(--ink); }
+.role-defs { margin: 14px 0 0; }
+.role-defs dt { margin-top: 14px; font-weight: 700; font-size: var(--fs-base); }
+.role-defs dd { margin: 4px 0 0; color: var(--muted); font-size: var(--fs-sm); line-height: 1.6; }
+@media (max-width: 1040px) { .people-layout { grid-template-columns: 1fr; gap: 30px; } }
+@media (max-width: 420px) { .people-row { flex-wrap: wrap; } .role-select select { width: 100%; } }
+select.input { appearance: auto; }

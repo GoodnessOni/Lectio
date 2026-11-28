@@ -5,6 +5,7 @@ const STORE = {
   token: 'lectio.inviteToken',
   classId: 'lectio.classId',
   name: 'lectio.displayName',
+  memberToken: 'lectio.memberToken',
 };
 const state = {
   view: 'landing',
@@ -12,6 +13,11 @@ const state = {
   classInfo: null,
   memberName: localStorage.getItem(STORE.name) || '',
   token: localStorage.getItem(STORE.token) || '',
+  memberToken: localStorage.getItem(STORE.memberToken) || '',
+  role: 'member',
+  subjects: [],
+  members: [],
+  lessonSubjectId: '',
   apiBaseUrl: localStorage.getItem(STORE.api) || window.LECTIO_CONFIG?.apiBaseUrl || '',
   extraRecordings: [],
   extraPhotos: [],
@@ -52,7 +58,9 @@ function apiBase() { return (state.apiBaseUrl || '').trim().replace(/\/$/, ''); 
 function isApiMode() { return Boolean(apiBase()); }
 function apiHeaders(extra = {}) {
   const headers = { ...extra };
-  if (state.token) headers['X-Invite-Token'] = state.token;
+  // A personal member token carries the role. The class invitation is only used until one exists.
+  if (state.memberToken) headers['X-Member-Token'] = state.memberToken;
+  else if (state.token) headers['X-Invite-Token'] = state.token;
   return headers;
 }
 async function apiRequest(path, options = {}) {
@@ -115,9 +123,34 @@ function formatDate(dateString) {
   if (!dateString) return 'Date not set';
   return new Intl.DateTimeFormat('en-GB', { day:'numeric', month:'short', year:'numeric' }).format(new Date(`${dateString}T00:00:00`));
 }
+const ROLE_LABELS = { owner:'Owner', editor:'Editor', member:'Member' };
+const ROLE_HELP = {
+  owner: 'You can record and study, publish notes, add subjects, invite classmates, and give classmates the editor role.',
+  editor: 'You can record and study, publish notes, add subjects and invite classmates.',
+  member: 'You can record, upload and study every lesson. Editors publish the shared notes.'
+};
+function canPublish() { return state.role === 'editor' || state.role === 'owner'; }
+function isOwner() { return state.role === 'owner'; }
+// Take the class, subjects, lessons and the caller's role from a GET /v1/classes/{id} reply.
+function applyClassData(data) {
+  state.classInfo = data.class || state.classInfo;
+  state.subjects = data.subjects || [];
+  state.remoteLectures = data.lectures || [];
+  state.role = data.me?.role || 'member';
+  if (state.classInfo?.inviteToken) state.token = state.classInfo.inviteToken;
+}
+function saveMember(member) {
+  if (!member) return;
+  state.role = member.role || state.role;
+  if (member.memberToken) {
+    state.memberToken = member.memberToken;
+    localStorage.setItem(STORE.memberToken, member.memberToken);
+  }
+}
 function setView(view) {
   if (state.recording && view !== 'capture') stopRecording();
   if (!['notes','capture','quiz','offline'].includes(view)) $('#lecture-audio')?.pause();
+  if (view === 'people' && !canPublish()) view = 'workspace';
   state.view = view;
   render();
   window.scrollTo({ top: 0, behavior: matchMedia('(prefers-reduced-motion: reduce)').matches ? 'auto' : 'smooth' });
@@ -230,17 +263,17 @@ function render() {
 }
 function renderWorkspaceShell(content) {
   const nav = [
-    ['workspace','Course home'], ['notes','Lecture'], ['capture','Recordings'], ['quiz','Practice'], ['offline','Offline study']
+    ['workspace','Class home'], ['notes','Lesson notes'], ['capture','Recordings'], ['quiz','Practice'], ['offline','Offline study']
   ];
-  const courseLabel = state.classInfo?.courseCode || 'Your class';
-  const courseTitle = state.classInfo?.title || 'Class workspace';
+  if (canPublish()) nav.push(['people','People and roles']);
+  const courseLabel = state.classInfo?.title || 'Your class';
   return `
     <div class="workspace-rail">
-      <div class="rail-course"><strong>${esc(courseLabel)}</strong><span>${esc(courseTitle)}</span></div>
+      <div class="rail-course"><strong>${esc(courseLabel)}</strong><span class="role-pill" data-role="${esc(state.role)}">Your role: ${esc(ROLE_LABELS[state.role] || 'Member')}</span></div>
       <nav class="rail-nav" aria-label="Course navigation">
         ${nav.map(([view,label]) => `<button class="${state.view === view ? 'active' : ''}" data-action="view" data-view="${view}" ${state.view === view ? 'aria-current="page"' : ''}>${label}</button>`).join('')}
       </nav>
-      <div class="rail-bottom"><div class="rail-access"><b>${isApiMode() ? 'Class connected' : 'Connection unavailable'}</b>${isApiMode() ? 'Your class invitation provides access to this course.' : 'Reconnect the shared Lectio service before recording or uploading.'}</div><button class="rail-setup-link" data-action="view" data-view="settings">Connection details</button></div>
+      <div class="rail-bottom"><div class="rail-access"><b>${isApiMode() ? 'Class connected' : 'Connection unavailable'}</b>${isApiMode() ? 'Your access to this class is saved on this device.' : 'Reconnect the shared Lectio service before recording or uploading.'}</div><button class="rail-setup-link" data-action="view" data-view="settings">Connection details</button></div>
     </div>
     <section class="workspace-main">${content}</section>
     ${renderAudioDock()}
@@ -253,10 +286,14 @@ function renderViewContent() {
   if (state.view === 'quiz') return state.lecture ? renderQuiz() : renderNoLecture('Practice questions');
   if (state.view === 'offline') return state.lecture ? renderOffline() : renderNoLecture('Offline study pack');
   if (state.view === 'settings') return renderSettings();
+  if (state.view === 'people') return renderPeople();
   return renderOverview();
 }
 function renderWorkspaceHeader(title, sub, actions = '') {
-  const context = state.classInfo?.courseCode || state.classInfo?.title || '';
+  const inLesson = ['notes','capture','quiz','offline'].includes(state.view) && state.lecture;
+  const context = inLesson
+    ? [state.lecture.subjectCode, state.classInfo?.title].filter(Boolean).join('. ')
+    : (state.classInfo?.title || '');
   return `<div class="workspace-head"><div>${context ? `<p class="workspace-context">${esc(context)}</p>` : ''}<h1>${title}</h1><p>${sub}</p></div><div class="head-actions">${actions}</div></div>`;
 }
 function renderAudioDock() {
@@ -283,31 +320,89 @@ function renderAudioDock() {
 }
 
 function renderNoLecture(title) {
-  return `${renderWorkspaceHeader(title, 'Choose a lecture from this course or create one to begin.', '')}
-    <div class="empty-state no-lecture"><h2>No lecture selected.</h2><p>Choose a lecture from the course home, or create the first lecture for this class. Recording, notes and practice become available when a lecture exists.</p>${isApiMode() ? '<button class="button button-gold button-small" data-action="lecture-create">Create lecture</button>' : '<button class="button button-gold button-small" data-action="view" data-view="settings">Connection details</button>'}<button class="inline-link" data-action="view" data-view="workspace">Back to course home</button></div>`;
+  return `${renderWorkspaceHeader(title, 'Choose a lesson from this class or create one to begin.', '')}
+    <div class="empty-state no-lecture"><h2>No lesson selected.</h2><p>Choose a lesson from the class home, or create the first lesson for this class. Recording, notes and practice become available when a lesson exists.</p>${isApiMode() ? '<button class="button button-gold button-small" data-action="lecture-create">Create lesson</button>' : '<button class="button button-gold button-small" data-action="view" data-view="settings">Connection details</button>'}<button class="inline-link" data-action="view" data-view="workspace">Back to class home</button></div>`;
+}
+function lessonRows() {
+  const rows = [];
+  const known = new Set();
+  for (const row of state.remoteLectures) {
+    rows.push(state.lecture?.id === row.id ? { ...row, ...state.lecture } : row);
+    known.add(row.id);
+  }
+  if (state.lecture?.id && !known.has(state.lecture.id)) rows.push(state.lecture);
+  return rows;
+}
+function renderLessonRow(lecture) {
+  const count = lecture.recordings?.length;
+  const detail = count == null ? formatDate(lecture.lectureDate) : `${formatDate(lecture.lectureDate)}. ${count} ${count === 1 ? 'recording' : 'recordings'}`;
+  return `<div class="lecture-row"><button class="lecture-open" data-action="open-lecture" data-id="${esc(lecture.id)}"><h3>${esc(lecture.title)}</h3><p>${detail}</p></button><div class="row-status">${esc(lectureStatusLabel(lecture.status))}</div></div>`;
 }
 function renderOverview() {
-  const lectureRows = [];
-  const known = new Set();
-  if (state.remoteLectures.length) {
-    for (const row of state.remoteLectures) {
-      const current = state.lecture?.id === row.id ? { ...row, ...state.lecture } : row;
-      lectureRows.push(current); known.add(row.id);
-    }
-  }
-  if (state.lecture?.id && !known.has(state.lecture.id)) { lectureRows.push(state.lecture); known.add(state.lecture.id); }
-  const actions = `<button class="button button-gold button-small" data-action="lecture-create">Add a lecture <span>＋</span></button>`;
-  const sub = `Course ${esc(state.classInfo?.courseCode || '')}. Class member: ${esc(state.memberName)}.`;
-  return `${renderWorkspaceHeader(esc(state.classInfo?.title || 'Course home'), sub, actions)}
+  const rows = lessonRows();
+  const subjects = state.subjects.length ? state.subjects : [{ id:'', code:state.classInfo?.courseCode || 'Course', title:state.classInfo?.title || '' }];
+  const firstId = subjects[0].id;
+  const actions = `${canPublish() ? '<button class="button button-quiet button-small" data-action="subject-create">Add a subject</button>' : ''}<button class="button button-gold button-small" data-action="lecture-create">Add a lesson <span aria-hidden="true">＋</span></button>`;
+  const sub = `Signed in as ${esc(state.memberName || 'a class member')}. ${esc(ROLE_LABELS[state.role] || 'Member')}.`;
+  const groups = subjects.map((subject) => {
+    const own = rows.filter((row) => (row.subjectId || firstId) === subject.id);
+    const heading = `${esc(subject.code)}${subject.title && subject.title !== subject.code ? ` <span class="subject-title">${esc(subject.title)}</span>` : ''}`;
+    return `<section class="subject-group" aria-labelledby="subject-${esc(subject.id || 'first')}">
+      <div class="section-title"><div><h2 id="subject-${esc(subject.id || 'first')}">${heading}</h2><p>${own.length} ${own.length === 1 ? 'lesson' : 'lessons'}. One published record for everyone in this class.</p></div><button class="button button-quiet button-small" data-action="lecture-create" data-subject-id="${esc(subject.id)}">Add a lesson here</button></div>
+      <div class="lecture-list">${own.length ? own.map(renderLessonRow).join('') : `<div class="empty-state"><h3>No lessons in this subject yet.</h3><p>Create the first lesson, then invite classmates to contribute recordings.</p></div>`}</div>
+    </section>`;
+  }).join('');
+  const invite = canPublish()
+    ? `<span class="note-heading">Class invitation</span><p>Share the invitation with classmates. They join as members and can record and study straight away. You can give a classmate the editor role later.</p><button class="inline-link" data-action="copy-invite">Copy class invitation</button>`
+    : `<span class="note-heading">Bringing in classmates</span><p>Ask an editor or the owner for the class invitation.</p>`;
+  return `${renderWorkspaceHeader(esc(state.classInfo?.title || 'Class home'), sub, actions)}
     <div class="overview-grid">
-      <div>
-        <div class="section-title"><div><h2>Lectures</h2><p>One published record for everyone in this class.</p></div></div>
-        <div class="lecture-list">
-          ${lectureRows.length ? lectureRows.map((lecture) => `<div class="lecture-row"><button class="lecture-open" data-action="open-lecture" data-id="${esc(lecture.id)}"><h3>${esc(lecture.title)}</h3><p>${formatDate(lecture.lectureDate)}. ${lecture.recordings?.length || 0} recordings</p></button><div class="row-status">${esc(lectureStatusLabel(lecture.status))}</div></div>`).join('') : `<div class="empty-state"><h3>No lectures in this course yet.</h3><p>Create the first lecture, then invite classmates to contribute recordings.</p><button class="button button-gold button-small" data-action="lecture-create">Create the first lecture</button></div>`}
-        </div>
+      <div class="subject-list">${groups}</div>
+      <div class="side-stack">
+        <aside class="side-note" aria-labelledby="role-heading"><span class="note-heading" id="role-heading">Your role: ${esc(ROLE_LABELS[state.role] || 'Member')}</span><p>${esc(ROLE_HELP[state.role] || ROLE_HELP.member)}</p></aside>
+        <aside class="side-note">${invite}</aside>
       </div>
-      <aside class="side-note"><span class="note-heading">Class invitation</span><p>Use the invitation shared by your class representative. It gives you access to the course without asking you to create another account.</p><button class="inline-link" data-action="copy-invite">Copy class invitation</button></aside>
     </div>`;
+}
+async function loadMembers() {
+  if (!isApiMode() || !state.classInfo || !canPublish()) return;
+  try {
+    const data = await apiRequest(`/v1/classes/${encodeURIComponent(state.classInfo.id)}/members`);
+    state.members = data.members || [];
+  } catch (error) { toast(error.message); }
+  if (state.view === 'people') render();
+}
+function renderPeople() {
+  const owner = isOwner();
+  const rows = state.members.map((member) => {
+    const control = owner && member.role !== 'owner'
+      ? `<label class="role-select"><span class="sr-only">Role for ${esc(member.displayName)}</span><select class="input" data-role-for="${esc(member.displayName)}"><option value="member" ${member.role === 'member' ? 'selected' : ''}>Member</option><option value="editor" ${member.role === 'editor' ? 'selected' : ''}>Editor</option></select></label>`
+      : `<span class="role-pill" data-role="${esc(member.role)}">${esc(ROLE_LABELS[member.role] || member.role)}</span>`;
+    return `<li class="people-row"><div><strong>${esc(member.displayName)}</strong><small>Joined ${formatDate(String(member.joinedAt || '').slice(0, 10))}</small></div>${control}</li>`;
+  }).join('');
+  return `${renderWorkspaceHeader('People and roles', owner ? 'Choose who can publish notes for this class.' : 'Everyone in this class and what they can do.', '')}
+    <div class="people-layout">
+      <div>
+        <ul class="people-list" aria-label="Class members">${rows || '<li class="people-row"><div><strong>Loading members.</strong></div></li>'}</ul>
+        <p class="microcopy people-status" id="people-status" role="status"></p>
+      </div>
+      <aside class="side-note"><span class="note-heading">What each role can do</span>
+        <dl class="role-defs"><dt>Member</dt><dd>${esc(ROLE_HELP.member)}</dd><dt>Editor</dt><dd>${esc(ROLE_HELP.editor)}</dd><dt>Owner</dt><dd>${esc(ROLE_HELP.owner)}</dd></dl>
+        <p class="microcopy">${owner ? 'Only the owner changes roles. The owner role cannot be changed.' : 'Only the owner changes roles.'}</p>
+      </aside>
+    </div>`;
+}
+async function changeRole(name, role, select) {
+  const status = $('#people-status');
+  try {
+    await apiRequest(`/v1/classes/${encodeURIComponent(state.classInfo.id)}/members`, { method:'PUT', headers:{'Content-Type':'application/json'}, body:JSON.stringify({ displayName:name, role }) });
+    state.members = state.members.map((member) => member.displayName === name ? { ...member, role } : member);
+    if (status) status.textContent = `${name} is now ${ROLE_LABELS[role].toLowerCase() === 'editor' ? 'an editor' : 'a member'}.`;
+  } catch (error) {
+    if (status) status.textContent = error.message;
+    const previous = state.members.find((member) => member.displayName === name)?.role;
+    if (select && previous) select.value = previous;
+  }
 }
 function supportedMime() {
   if (!window.MediaRecorder?.isTypeSupported) return '';
@@ -330,7 +425,7 @@ function renderRecordingItem(recording) {
       ? `<audio class="recording-audio-preview" controls preload="metadata" src="${esc(previewUrl)}" aria-label="Listen to ${esc(recording.fileName)}"></audio>`
       : `<button class="recording-preview-action" type="button" data-action="recording-listen" data-recording-id="${esc(recording.id)}">Listen to original recording</button>`)
     : '<small>Original audio is not available.</small>';
-  return `<div class="recording-item"><div><strong>${esc(recording.fileName)}</strong><small>Uploaded by ${esc(recording.uploadedBy || 'Classmate')}. Duration ${formatTime(recording.durationSec)}. Size ${(recording.sizeBytes / 1024 / 1024).toFixed(1)} MB.</small>${score !== null ? `<div class="quality-meter"><i style="width:${score}%"></i></div><small>Comparison signal ${score}/100 (heuristic)${flags ? `. Listen for: ${esc(flags)}` : ''}</small>` : `<small>Waiting for audio comparison</small>`}<div class="recording-preview" data-recording-preview="${esc(recording.id)}">${preview}</div></div><div class="recording-side">${isPublished ? '<b>Selected recording</b>' : pending ? '<b>Pending selection</b>' : `<label><input type="radio" name="recording-choice" value="${esc(recording.id)}" aria-label="Select ${esc(recording.fileName)}" ${state.selectedRecordingId === recording.id ? 'checked' : ''} /> <span aria-hidden="true">Select</span></label>`}</div></div>`;
+  return `<div class="recording-item"><div><strong>${esc(recording.fileName)}</strong><small>Uploaded by ${esc(recording.uploadedBy || 'Classmate')}. Duration ${formatTime(recording.durationSec)}. Size ${(recording.sizeBytes / 1024 / 1024).toFixed(1)} MB.</small>${score !== null ? `<div class="quality-meter"><i style="width:${score}%"></i></div><small>Comparison signal ${score}/100 (heuristic)${flags ? `. Listen for: ${esc(flags)}` : ''}</small>` : `<small>Waiting for audio comparison</small>`}<div class="recording-preview" data-recording-preview="${esc(recording.id)}">${preview}</div></div><div class="recording-side">${isPublished ? '<b>Selected recording</b>' : pending ? '<b>Pending selection</b>' : !canPublish() ? '' : `<label><input type="radio" name="recording-choice" value="${esc(recording.id)}" aria-label="Select ${esc(recording.fileName)}" ${state.selectedRecordingId === recording.id ? 'checked' : ''} /> <span aria-hidden="true">Select</span></label>`}</div></div>`;
 }
 
 async function loadRecordingPreview(recordingId) {
@@ -366,7 +461,7 @@ function renderCapture() {
   const errorHtml = currentError ? (currentError.code === 'backend_not_configured' ? `<div class="service-notice" role="alert"><strong>Recording cannot be processed yet.</strong><p>${esc(currentError.message)}</p><button class="inline-link" data-action="view" data-view="settings">Open connection details</button></div>` : currentError.code === 'connection_lost' ? `<div class="warning-line" role="alert"><strong>Connection interrupted.</strong><p>${esc(currentError.message)} The latest published notes have not been changed. Reconnect, then check the lecture status.</p><button class="inline-link" data-action="refresh-lecture">Check lecture status</button></div>` : `<div class="error-line" role="alert"><strong>Lectio couldn't complete that step.</strong><p>${esc(currentError.message || 'Please check the connection and try again.')}</p>${currentError.retryable ? ' <button class="inline-link" data-action="process">Try again</button>' : ''}</div>`) : '';
   return `${renderWorkspaceHeader('Record and compare', `${esc(state.lecture.title)}. ${formatDate(state.lecture.lectureDate)}`, `<span class="status-label ${statusClass(state.lecture.status)}">${esc(statusText())}</span>`)}
     ${accessNotice}
-    <div class="section-title"><div><h2>Contribute to this lecture</h2><p>Up to 3 audio recordings per lecture, each up to 150 MB. That holds a full lecture of several hours. Long files upload in parts and can resume if your connection drops.</p></div></div>
+    <div class="section-title"><div><h2>Contribute to this lesson</h2><p>Up to 3 audio recordings per lesson, each up to 150 MB. That holds a full lecture of several hours. Long files upload in parts and can resume if your connection drops.</p></div></div>
     <div class="capture-layout">
       <div class="form-stack">
         <label class="consent-check"><input id="consent-check" type="checkbox" ${canContribute ? '' : 'disabled'} /><span>I have permission to share this recording and any clearly identifiable people or board photos with this class. <span class="required-note">Required before sharing.</span></span></label><p class="microcopy consent-legal-note">This reminder does not replace legal clearance. Follow your institution’s recording, privacy and consent rules.</p>
@@ -393,8 +488,10 @@ function renderCapture() {
         </div>
         <div>
           <span class="field-label">Processing</span>
-          <div class="record-row"><button class="button button-gold button-small" data-action="process" ${recordings.length === 0 || busy || !canContribute ? 'disabled' : ''}>${state.lecture.revision > 0 ? 'Process again' : 'Process lecture'}</button><button class="button button-quiet button-small" data-action="view" data-view="settings">Connection details</button></div>
-          <p class="microcopy" style="margin-top:9px">Lectio compares the recordings and transcribes one selected file. The comparison is a guide, not a guarantee. Listen and choose another file when it sounds clearer.</p>
+          ${canPublish()
+            ? `<div class="record-row"><button class="button button-gold button-small" data-action="process" ${recordings.length === 0 || busy || !canContribute ? 'disabled' : ''}>${state.lecture.revision > 0 ? 'Process again' : 'Process lesson'}</button><button class="button button-quiet button-small" data-action="view" data-view="settings">Connection details</button></div>
+          <p class="microcopy" style="margin-top:9px">Lectio compares the recordings and transcribes one selected file. The comparison is a guide, not a guarantee. Listen and choose another file when it sounds clearer.</p>`
+            : `<div class="role-note" role="note"><strong>Editors publish the notes.</strong><p>You can record, upload and study here. When the recordings are ready, an editor or the owner of this class processes them and publishes the shared notes.</p></div>`}
         </div>
       </div>
       <aside>
@@ -577,12 +674,20 @@ function showModal(kind) {
     if (!isApiMode()) {
       body.innerHTML = `<div class="service-notice" role="status"><strong>This site cannot create a shared class yet.</strong><p>The class service has not been connected, so a class created here would not be visible to students. Ask the person maintaining Lectio to complete the connection.</p><button type="button" class="service-text-link" data-action="modal-settings">Connection details <span aria-hidden="true">↗</span></button></div><p class="modal-foot">Once connected, a class representative can create the course and share its invitation. Students do not need separate accounts.</p>`;
     } else {
-      body.innerHTML = `<form class="modal-form" id="create-form"><label><span class="field-label">Course code</span><input class="input" id="create-code" required placeholder="Enter course code" maxlength="32"/></label><label><span class="field-label">Course title</span><input class="input" id="create-title" required placeholder="Enter course title" maxlength="100"/></label><label><span class="field-label">Your display name</span><input class="input" id="create-name" required value="${esc(state.memberName)}" maxlength="60"/></label><button class="button button-gold" type="submit">Create class <span>↗</span></button></form><p class="modal-foot">Your class will have one invitation token. Share it only with students who should be able to access this course.</p>`;
+      body.innerHTML = `<form class="modal-form" id="create-form"><label><span class="field-label">Course code</span><input class="input" id="create-code" required placeholder="Enter course code" maxlength="32"/></label><label><span class="field-label">Course title</span><input class="input" id="create-title" required placeholder="Enter course title" maxlength="100"/></label><label><span class="field-label">Your display name</span><input class="input" id="create-name" required value="${esc(state.memberName)}" maxlength="60"/></label><button class="button button-gold" type="submit">Create class <span>↗</span></button></form><p class="modal-foot">You become the class owner. Classmates join with an invitation as members, and you can give them the editor role later. Share the invitation only with students who should have access.</p>`;
     }
   } else if (kind === 'lecture') {
-    title.textContent = 'Add a lecture';
-    eyebrow.textContent = 'NEW LECTURE';
-    body.innerHTML = `<form class="modal-form" id="lecture-form"><label><span class="field-label">Lecture title</span><input class="input" id="lecture-title" required placeholder="Enter the lecture title" maxlength="120"/></label><label><span class="field-label">Lecture date</span><input class="input" id="lecture-date" type="date" required value="${new Date().toISOString().slice(0,10)}"/></label><button class="button button-gold" type="submit">Create lecture <span>↗</span></button></form><p class="modal-foot">Same-lecture recordings are grouped manually. Lectio will not guess duplicates or merge lectures.</p>`;
+    title.textContent = 'Add a lesson';
+    eyebrow.textContent = 'NEW LESSON';
+    const wanted = state.lessonSubjectId || state.subjects[0]?.id || '';
+    const picker = state.subjects.length > 1
+      ? `<label><span class="field-label">Subject</span><select class="input" id="lecture-subject">${state.subjects.map((subject) => `<option value="${esc(subject.id)}" ${subject.id === wanted ? 'selected' : ''}>${esc(subject.code)}${subject.title ? ` ${esc(subject.title)}` : ''}</option>`).join('')}</select></label>`
+      : '';
+    body.innerHTML = `<form class="modal-form" id="lecture-form"><label><span class="field-label">Lesson title</span><input class="input" id="lecture-title" required placeholder="Enter the lesson title" maxlength="120"/></label>${picker}<label><span class="field-label">Lecture date</span><input class="input" id="lecture-date" type="date" required value="${new Date().toISOString().slice(0,10)}"/></label><button class="button button-gold" type="submit">Create lesson <span>↗</span></button></form><p class="modal-foot">Anyone in the class can add a lesson. Same-lesson recordings are grouped manually. Lectio will not guess duplicates or merge lectures.</p>`;
+  } else if (kind === 'subject') {
+    title.textContent = 'Add a subject';
+    eyebrow.textContent = 'NEW SUBJECT';
+    body.innerHTML = `<form class="modal-form" id="subject-form"><label><span class="field-label">Course code</span><input class="input" id="subject-code" required placeholder="For example MEE 305" maxlength="32"/></label><label><span class="field-label">Course title</span><input class="input" id="subject-title" required placeholder="For example Thermodynamics" maxlength="100"/></label><button class="button button-gold" type="submit">Add subject <span>↗</span></button></form><p class="modal-foot">Editors and the owner add subjects. Lessons are grouped under their subject.</p>`;
   }
   modal.hidden = false;
   setTimeout(() => $('#modal input')?.focus(), 30);
@@ -621,6 +726,9 @@ async function createClass(form) {
     const result = await apiRequest('/v1/classes', { method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify({ courseCode, title, createdByDisplayName: displayName }), noInviteToken:true });
     state.classInfo = result.class;
     state.token = result.class.inviteToken;
+    state.subjects = result.subject ? [result.subject] : [];
+    state.members = [];
+    saveMember(result.member);
     localStorage.setItem(STORE.classId, state.classInfo.id);
     state.lecture = null;
     localStorage.setItem(STORE.token, state.token);
@@ -644,9 +752,10 @@ async function joinClass() {
       const result = await apiRequest('/v1/classes/join', { method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify({ inviteToken: token, displayName }), noInviteToken:true });
       state.classInfo = result.class;
       state.token = token;
+      saveMember(result.member);
       localStorage.setItem(STORE.classId, state.classInfo.id);
-          const data = await apiRequest(`/v1/classes/${encodeURIComponent(state.classInfo.id)}`);
-      state.remoteLectures = data.lectures || [];
+      const data = await apiRequest(`/v1/classes/${encodeURIComponent(state.classInfo.id)}`);
+      applyClassData(data);
       state.localLectures = [];
       state.extraRecordings = [];
       state.extraPhotos = [];
@@ -663,30 +772,34 @@ async function joinClass() {
     closeModal();
     history.replaceState(null, '', location.pathname + location.search);
     setView('workspace');
-    toast('Your class is open.');
+    toast(state.role === 'member' ? 'Your class is open. You joined as a member.' : `Your class is open. You are the ${ROLE_LABELS[state.role].toLowerCase()}.`);
   } catch (error) { showInlineError(error.message); }
 }
 async function restoreSavedClass() {
-  if (!isApiMode() || !state.token || !state.memberName || initialToken) return;
+  if (!isApiMode() || initialToken || (!state.token && !state.memberToken)) return;
   try {
     let classId = localStorage.getItem(STORE.classId) || '';
-    if (classId) {
-      const saved = await apiRequest(`/v1/classes/${encodeURIComponent(classId)}`);
-      state.classInfo = saved.class;
-      state.remoteLectures = saved.lectures || [];
-    } else {
-      const joined = await apiRequest('/v1/classes/join', {
-        method:'POST',
-        headers:{'Content-Type':'application/json'},
-        body:JSON.stringify({ inviteToken:state.token, displayName:state.memberName }),
-        noInviteToken:true
-      });
-      state.classInfo = joined.class;
-      classId = state.classInfo.id;
-      localStorage.setItem(STORE.classId, classId);
-      const workspace = await apiRequest(`/v1/classes/${encodeURIComponent(classId)}`);
-      state.remoteLectures = workspace.lectures || [];
+    if (!state.memberToken && state.token && state.memberName) {
+      // A session saved before roles existed has only the invitation. Join again with the saved
+      // name once, to receive a personal token. If the name is taken the session stays read and record only.
+      try {
+        const joined = await apiRequest('/v1/classes/join', {
+          method:'POST',
+          headers:{'Content-Type':'application/json'},
+          body:JSON.stringify({ inviteToken:state.token, displayName:state.memberName }),
+          noInviteToken:true
+        });
+        saveMember(joined.member);
+        classId = joined.class.id;
+        localStorage.setItem(STORE.classId, classId);
+      } catch (error) {
+        if (error.code !== 'name_taken') throw error;
+        toast('That name already belongs to someone else in this class, so you have member access only. Join again with a different name to get your own access.');
+      }
     }
+    if (!classId) return;
+    applyClassData(await apiRequest(`/v1/classes/${encodeURIComponent(classId)}`));
+    localStorage.setItem(STORE.classId, classId);
     state.localLectures = [];
     state.extraRecordings = [];
     state.extraPhotos = [];
@@ -701,18 +814,32 @@ async function restoreSavedClass() {
   } catch (error) {
     if (error.status === 401) {
       state.token = '';
+      state.memberToken = '';
       localStorage.removeItem(STORE.token);
+      localStorage.removeItem(STORE.memberToken);
       localStorage.removeItem(STORE.classId);
-      toast('Your saved class invitation is no longer valid. Join again with a current invitation.');
+      toast('Your saved class access is no longer valid. Join again with a current invitation.');
     } else {
       toast('Your saved class could not be reopened. Check the connection and try again.');
     }
   }
 }
 
+async function createSubject() {
+  const code = $('#subject-code').value.trim();
+  const title = $('#subject-title').value.trim();
+  if (!code || !title) return;
+  try {
+    const result = await apiRequest(`/v1/classes/${encodeURIComponent(state.classInfo.id)}/subjects`, { method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({ code, title }) });
+    state.subjects = [...state.subjects, result.subject];
+    closeModal();
+    render();
+    toast(`${result.subject.code} added to this class.`);
+  } catch (error) { showInlineError(error.message); }
+}
 async function createLecture() {
   if (!isApiMode()) {
-    showInlineError('Join your class through the shared Lectio service before creating a lecture.');
+    showInlineError('Join your class through the shared Lectio service before creating a lesson.');
     return;
   }
   const title = $('#lecture-title').value.trim();
@@ -721,12 +848,12 @@ async function createLecture() {
   try {
     let lecture;
     if (isApiMode()) {
-      const result = await apiRequest(`/v1/classes/${encodeURIComponent(state.classInfo.id)}/lectures`, { method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({ title, lectureDate }) });
+      const result = await apiRequest(`/v1/classes/${encodeURIComponent(state.classInfo.id)}/lectures`, { method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({ title, lectureDate, ...($('#lecture-subject')?.value || state.lessonSubjectId || state.subjects[0]?.id ? { subjectId:$('#lecture-subject')?.value || state.lessonSubjectId || state.subjects[0]?.id } : {}) }) });
       lecture = result.lecture;
     }
     releaseMediaUrls();
     state.lecture = lecture;
-    const summary = { id:lecture.id, title:lecture.title, lectureDate:lecture.lectureDate, status:lecture.status, revision:lecture.revision, recordings:lecture.recordings || [] };
+    const summary = { id:lecture.id, title:lecture.title, lectureDate:lecture.lectureDate, status:lecture.status, revision:lecture.revision, subjectId:lecture.subjectId, recordings:lecture.recordings || [] };
     if (isApiMode()) {
       state.remoteLectures = [summary, ...state.remoteLectures.filter((row) => row.id !== lecture.id)];
     }
@@ -735,7 +862,7 @@ async function createLecture() {
     state.selectedRecordingId = null;
     closeModal();
     setView('capture');
-    toast('Lecture created. Add a consented recording to continue.');
+    toast('Lesson created. Add a consented recording to continue.');
   } catch (error) { showInlineError(error.message); }
 }
 function showInlineError(message) {
@@ -1075,7 +1202,8 @@ function answerQuestion(questionId, choiceId) {
 }
 async function copyInvite() {
   if (!isApiMode()) return toast('Open your connected class before sharing an invitation. This class has no class invitation.');
-  const token = state.token || state.classInfo?.inviteToken || '';
+  const token = state.classInfo?.inviteToken || (canPublish() ? state.token : '');
+  if (!token) return toast('Ask an editor or the owner of this class for the invitation.');
   const url = `${location.origin}${location.pathname}#token=${encodeURIComponent(token)}`;
   try {
     if (!navigator.clipboard?.writeText) throw new Error('Clipboard permission is unavailable.');
@@ -1089,6 +1217,10 @@ async function copyInvite() {
 function leaveClass() {
   releaseMediaUrls();
   state.token = '';
+  state.memberToken = '';
+  state.role = 'member';
+  state.subjects = [];
+  state.members = [];
   state.classInfo = null;
   state.lecture = null;
   state.remoteLectures = [];
@@ -1097,6 +1229,7 @@ function leaveClass() {
   state.extraPhotos = [];
   state.selectedRecordingId = null;
   localStorage.removeItem(STORE.token);
+  localStorage.removeItem(STORE.memberToken);
   localStorage.removeItem(STORE.classId);
   setView('landing');
   toast('This browser has left the class. The shared class and its recordings have not been deleted.');
@@ -1319,8 +1452,9 @@ document.addEventListener('click', async (event) => {
     else if (action === 'join-open') showModal('join');
     else if (action === 'create-open') showModal('create');
     else if (action === 'modal-close') closeModal();
-    else if (action === 'view') setView(actionNode.dataset.view);
-    else if (action === 'lecture-create') showModal('lecture');
+    else if (action === 'view') { setView(actionNode.dataset.view); if (state.view === 'people') await loadMembers(); }
+    else if (action === 'lecture-create') { state.lessonSubjectId = actionNode.dataset.subjectId || ''; showModal('lecture'); }
+    else if (action === 'subject-create') showModal('subject');
     else if (action === 'open-lecture') {
       const id = actionNode.dataset.id;
       if (isApiMode()) { const nextLecture = (await apiRequest(`/v1/lectures/${encodeURIComponent(id)}`)).lecture; if (state.lecture?.id !== nextLecture.id) releaseMediaUrls(); state.lecture = nextLecture; }
@@ -1354,6 +1488,7 @@ document.addEventListener('submit', async (event) => {
   if (event.target.id === 'create-form') { event.preventDefault(); await createClass(event.target); }
   if (event.target.id === 'join-form') { event.preventDefault(); await joinClass(); }
   if (event.target.id === 'lecture-form') { event.preventDefault(); await createLecture(); }
+  if (event.target.id === 'subject-form') { event.preventDefault(); await createSubject(); }
 });
 document.addEventListener('change', async (event) => {
   if (event.target.id === 'audio-upload') {
@@ -1372,6 +1507,10 @@ document.addEventListener('change', async (event) => {
     }
     try { await addPhotoFile(file); } catch (error) { toast(error.message); }
     event.target.value = '';
+  }
+  if (event.target.dataset?.roleFor) {
+    await changeRole(event.target.dataset.roleFor, event.target.value, event.target);
+    return;
   }
   if (event.target.name === 'recording-choice') {
     state.selectedRecordingId = event.target.value;
