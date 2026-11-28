@@ -14,11 +14,12 @@ Backend and AI (`/backend`): Python FastAPI plus a background worker, storage, q
 
 ## Current limits (configurable)
 
-Do not promise a full-hour lecture.
+Full-length lectures are supported. There is no per-recording duration cap by default (`LECTIO_MAX_DURATION_SEC` is `0`, which means unlimited; set a number of seconds to enforce one). The size cap is the real ceiling.
 
 - At most 3 recordings per lecture.
-- At most 180 seconds (3 minutes) per recording, including in-browser captures.
-- At most 20 MB per uploaded or recorded file (audio or photo).
+- At most 150 MB per audio file (`LECTIO_MAX_UPLOAD_BYTES`). Browser Opus at 32 kbps is about 14 MB per hour, so a 150 MB file holds many hours. A 128 kbps MP3 holds about 2.6 hours.
+- At most 20 MB per photo (`LECTIO_MAX_PHOTO_BYTES`). A photo timestamp can be any number of seconds from 0.
+- Files over about 20 MB should be sent with the chunked, resumable upload below. A single multipart request still works, but hosts and proxies in front of the API may reject very large single requests.
 - Accepted audio: `audio/mp4` (.m4a, .mp4), `audio/mpeg` (.mp3), `audio/wav` (.wav), `audio/webm` (.webm), `audio/ogg` (.ogg, .oga). Reject other types clearly.
 - Photos: `image/jpeg`, `image/png`, `image/webp`.
 - One selected recording is transcribed per process run.
@@ -181,11 +182,21 @@ Fields: `file` (required), `uploadedBy` (required display name).
 
 Response `201`: `{ "recording": { ...Recording, quality null, selected false, selectionReason null } }`
 
-Reject oversize, over-duration, wrong type, or a 4th recording with `400` and `error.code` of `file_too_large`, `duration_too_long`, `unsupported_type`, or `recording_limit`. If `lecture.status` is `processing`, return `409` `lecture_processing`.
+Reject oversize, over-duration (only when a duration cap is configured), wrong type, or a 4th recording with `400` and `error.code` of `file_too_large`, `duration_too_long`, `unsupported_type`, or `recording_limit`. If `lecture.status` is `processing`, return `409` `lecture_processing`. Duration is read from the file header, or measured by decoding when the header has none (Chrome WebM recordings).
+
+#### Chunked, resumable upload (recommended for long recordings)
+
+1. `POST /v1/lectures/{lectureId}/uploads` with JSON `{ "uploadedBy": "Name", "fileName": "lecture.m4a", "sizeBytes": 52428800 }`. Response `201`: `{ "upload": { "id", "lectureId", "fileName", "sizeBytes", "receivedBytes": 0, "chunkBytes": 8388608 } }`. Rejects with `file_too_large` when `sizeBytes` is over the cap, `recording_limit`, `lecture_processing`, or `409` `too_many_uploads`.
+2. `PUT /v1/uploads/{uploadId}?offset=N` with the raw bytes as the body (`Content-Type: application/octet-stream`). `offset` must equal `receivedBytes`. A chunk is at most `chunkBytes`. Response `200`: `{ "upload": { ... } }`. A wrong offset returns `409` `upload_offset_mismatch` with `error.details.receivedBytes`. A failed or oversize chunk is rolled back, so `receivedBytes` stays exact.
+3. `GET /v1/uploads/{uploadId}` returns the same `upload` object. Use it to resume after a dropped connection: read `receivedBytes`, then continue from that offset.
+4. `POST /v1/uploads/{uploadId}/complete` checks that every byte arrived (`409` `upload_incomplete` otherwise), then validates the file exactly like the single-request route and returns `201` `{ "recording": { ... } }`. If validation fails, the session is deleted and the client starts a new upload.
+5. `DELETE /v1/uploads/{uploadId}` cancels. Unfinished sessions expire after 24 hours (`LECTIO_UPLOAD_SESSION_TTL_SEC`). Sessions are scoped to the class token that made them.
+
+Unfinished sessions live on the server's disk, which is temporary on free hosting, so a restart can lose them. The client then gets `404` and starts again.
 
 `POST /v1/lectures/{lectureId}/photos` (multipart)
 
-Fields: `file`, `timestampSec` (required number), `caption` (optional).
+Fields: `file`, `timestampSec` (required number, 0 or more, no upper limit), `caption` (optional).
 
 Response `201`: `{ "photo": { ...Photo } }`. Same `409` if processing.
 
@@ -282,6 +293,7 @@ Also mock locally (not API): `draft` with one unranked recording; `processing` a
 
 ## Changelog
 
+- 2026-11-28: Full-length lectures. The 3-minute cap is removed (duration cap is now optional and off by default). Audio size cap raised from 20 MB to 150 MB. Photo size cap stays 20 MB. Chunked, resumable upload routes added. Long recordings are transcribed in pieces and summarised in windows. Cleaned audio for recordings over 15 minutes is AAC (`audio/mp4`) instead of WAV. Routes and fields from v0.1 are unchanged.
 - 2026-11-10: Documentation wording updated so the contract describes the product and API, not a competition or personal assignment. API names, routes, and behavior are unchanged.
 - 2026-11-10, later the same day: v0.1 updated. Media endpoint and blob object URLs. Embedded offline manifest (no file:// fetch). Reprocess with optional `recordingId` replaces a separate selection route. Pending vs published selection. Polling stops on `job.status`. In-browser MediaRecorder plus upload fallback, with WebM and Ogg accepted. Offline viewer assets are delivered by the frontend and packaged by the backend.
 - 2026-11-10: v0.1 proposed. Contract, README, and `lecture.fixture.json`.

@@ -36,7 +36,9 @@ Worker order: rank every recording, choose auto or requested id, set pending tar
 - Demo deletion is allowed for any member who has the class invite token. There is no separate owner/admin role in this prototype.
 - If a successful revision exists but `offline-reader/` files are not on disk, `export.available` is `false` and `GET .../export` returns `409` with `offline_reader_not_configured`. The backend does not invent an offline UI.
 - If there is no successful revision, export returns `409` `export_not_ready`.
-- Upload duration allows 1.0 second of container padding on top of the 180 second limit (`LECTIO_DURATION_TOLERANCE_SEC`).
+- There is no duration cap by default. If `LECTIO_MAX_DURATION_SEC` is set above 0, upload duration allows 1.0 second of container padding on top of it (`LECTIO_DURATION_TOLERANCE_SEC`).
+- Chunked uploads (`/v1/lectures/{id}/uploads`, `PUT /v1/uploads/{id}?offset=N`, `.../complete`) are an addition to the contract for long recordings. They use the same validation as the single-request route.
+- `error.details` is an optional object on some errors (for example `receivedBytes` on `upload_offset_mismatch`).
 - If basic cleanup fails, the job still continues and `cleanup.applied` is `false`. The original file is kept.
 - Draft lectures use empty arrays for `recordings`, `photos`, and `questions`. `notes`, `transcript`, `cleanup`, and `selection` stay `null` until a successful revision (selection may appear earlier once a target is chosen).
 - CORS is an exact origin list from `CORS_ORIGINS`. There is no wildcard.

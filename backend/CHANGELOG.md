@@ -1,5 +1,18 @@
 # Lectio backend changelog
 
+## 2026-11-28 (Africa/Lagos) - full-length lectures
+
+- Removed the 3-minute cap. `LECTIO_MAX_DURATION_SEC` now defaults to `0` (no cap) and is still honoured when set.
+- Audio size cap raised from 20 MB to 150 MB. Photos keep a separate 20 MB cap (`LECTIO_MAX_PHOTO_BYTES`).
+- Uploads stream to disk in pieces instead of being held in memory.
+- Added chunked, resumable upload: `POST /v1/lectures/{id}/uploads`, `PUT /v1/uploads/{id}?offset=N`, `GET /v1/uploads/{id}`, `POST /v1/uploads/{id}/complete`, `DELETE /v1/uploads/{id}`.
+- Ranking decodes in streamed blocks. A 2 hour recording processed in about 140 MB of peak memory in a local test.
+- Duration is measured by decoding when the header has none. Chrome WebM recordings have no header duration, so these were previously rejected as unreadable.
+- Transcription: files over 20 MB or 30 minutes are cut into 10 minute Opus pieces, sent one at a time, and stitched back with correct timings. Rate limits (429) and 5xx are retried with backoff.
+- Notes: long transcripts are summarised in windows and merged, so one request never carries a whole lecture.
+- Cleaned audio for recordings over 15 minutes is AAC in `.m4a` (`audio/mp4`) instead of WAV.
+- 60 automated tests pass (31 existing, 29 new). The Groq calls are tested against a mocked transport only; they have not been run against the live service with a full-length lecture.
+
 ## 2026-11-10 (Africa/Lagos) - first runnable increment
 
 Built a local FastAPI backend that matches contract v0.1 field names and routes.
