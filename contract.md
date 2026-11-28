@@ -39,7 +39,7 @@ Full-length lectures are supported. There is no per-recording duration cap by de
 
 Shared shape. The canonical full example is `lecture.fixture.json`. Use these names exactly.
 
-Top-level fields: `id`, `classId`, `subjectId`, `subjectCode`, `subjectTitle`, `courseCode` (same as `subjectCode`, kept for older clients), `viewer`, `title`, `lectureDate`, `status`, `revision`, `createdAt`, `updatedAt`, `error`, `job`, `recordings`, `selection`, `cleanup`, `transcript`, `notes`, `photos`, `questions`, `export`.
+Top-level fields: `id`, `classId`, `subjectId`, `subjectCode`, `subjectTitle`, `courseCode` (same as `subjectCode`, kept for older clients), `viewer`, `publishedAt`, `publishedBy`, `markers`, `review`, `title`, `lectureDate`, `status`, `revision`, `createdAt`, `updatedAt`, `error`, `job`, `recordings`, `selection`, `cleanup`, `transcript`, `notes`, `photos`, `questions`, `export`.
 
 `status`: `draft` | `processing` | `ready` | `failed`.
 
@@ -108,7 +108,7 @@ Recording:
 
 If cleanup was skipped or failed, `applied` is `false` and the cleaned asset fields are `null`. Original asset fields still point at the kept original.
 
-Transcript segment: `{ "id": "seg_001", "startSec": 0.0, "endSec": 14.2, "text": "..." }`. `transcript` is `null` until a successful revision exists, then `{ "language": "en", "segments": [ ... ] }`.
+Transcript segment: `{ "id": "seg_001", "startSec": 0.0, "endSec": 14.2, "text": "..." }`, plus the optional `confidence` (0 to 1) and `noSpeechProb` (0 to 1) when the transcription service reports them. Clients must not require either. `transcript` is `null` until a successful revision exists, then `{ "language": "en", "segments": [ ... ] }`.
 
 `notes`: `{ "sections": [ ... ], "unsupportedClaims": [] }`. Section: `{ "id", "heading", "kind", "body", "steps": ["..."], "sourceSegmentIds": ["seg_001"] }`. `kind`: `definition` | `worked_steps` | `key_point`. `steps` is required for `worked_steps`, omitted otherwise. Every section must include at least one `sourceSegmentIds` entry that exists in the transcript.
 
@@ -132,7 +132,7 @@ Job:
 }
 ```
 
-`job.status`: `queued` | `running` | `succeeded` | `failed`. `job.stage`: `queued` | `ranking` | `selecting` | `cleaning` | `transcribing` | `generating` | `done`. `job.revision` is the revision that will be published if this job succeeds (1 on the first success). `job.targetRecordingId` is the recording being processed, once chosen.
+`job.status`: `queued` | `running` | `succeeded` | `failed`. `job.stage`: `queued` | `ranking` | `selecting` | `cleaning` | `transcribing` | `generating` | `review` | `done`. `review` means the job finished and its result is held for an editor (see Review). `job.review` is `true` for a job that holds its result. `job.revision` is the revision that will be published if this job succeeds (1 on the first success). `job.targetRecordingId` is the recording being processed, once chosen.
 
 If a successful revision already exists and a later reprocess fails, keep `lecture.status` as `ready`, keep the previous artifacts, and set `job.status` to `failed` with `job.error`. If no successful revision exists yet, a failed process sets `lecture.status` to `failed`.
 
@@ -240,13 +240,35 @@ Response `201`: `{ "photo": { ...Photo } }`. Same `409` if processing.
 
 `POST /v1/lectures/{lectureId}/process`
 
-Optional JSON body: `{ "recordingId": "rec_A1" }` or `{}`. If `recordingId` is omitted, the worker auto-picks after ranking. If present, that choice is manual. Idempotent. Response `202`: `{ "job": { ... } }`. If a job is already running, or the lecture already has a successful revision and is `ready`, return the existing job and do not transcribe again.
+Optional JSON body: `{ "recordingId": "rec_A1", "review": true }` or `{}`. `review` (boolean, default `false`) holds the finished result for an editor instead of publishing it; the web app always sends `true`. If `recordingId` is omitted, the worker auto-picks after ranking. If present, that choice is manual. Idempotent. Response `202`: `{ "job": { ... } }`. If a job is already running, or the lecture already has a successful revision and is `ready`, return the existing job and do not transcribe again.
 
 Worker order: rank every recording (quality becomes visible on GET lecture), choose the highest score unless a `recordingId` was requested, set `selection.pendingRecordingId` and `job.targetRecordingId`, flag weak candidates, basic cleanup on the chosen file, transcribe that file only, generate notes and questions with source segment ids, then publish selection plus artifacts together and set `revision` to 1 on first success.
 
 `POST /v1/lectures/{lectureId}/reprocess`
 
-Optional JSON body: `{ "recordingId": "rec_B2" }`. If `recordingId` is present, that is the new manual target. If omitted, retry `job.targetRecordingId` from the last job, or the published `selection.recordingId` if there was no last target. Response `202`: `{ "job": { ... } }`. Sets `lecture.status` to `processing` and `selection.pendingRecordingId` to the target. Does not change published `selection.recordingId`, notes, transcript, questions, or cleanup until the job succeeds. If a job is already running, return `409` `lecture_processing`. On success, publish the new selection and artifacts in one step and increment `revision`. On failure after a successful revision already exists, leave those artifacts and that revision unchanged.
+Optional JSON body: `{ "recordingId": "rec_B2", "review": true }`. `review` works as for Process. If `recordingId` is present, that is the new manual target. If omitted, retry `job.targetRecordingId` from the last job, or the published `selection.recordingId` if there was no last target. Response `202`: `{ "job": { ... } }`. Sets `lecture.status` to `processing` and `selection.pendingRecordingId` to the target. Does not change published `selection.recordingId`, notes, transcript, questions, or cleanup until the job succeeds. If a job is already running, return `409` `lecture_processing`. On success, publish the new selection and artifacts in one step and increment `revision`. On failure after a successful revision already exists, leave those artifacts and that revision unchanged.
+
+#### Review
+
+With `review: true` the job stops after generating notes. It stores a draft on the lesson and ends with `job.status` `succeeded` and `job.stage` `review`. The published pack (`revision`, transcript, notes, questions, selection, cleanup, markers) does not change. A lesson with no published revision stays `draft`. One with a published revision stays `ready` and keeps showing it. A newer draft replaces an older one when its job succeeds. A job that fails never touches the published pack or an earlier draft.
+
+`lecture.review` is `null` for members. For editors and the owner it is `null` or `{ "available": true, "createdAt", "baseRevision", "revision", "recordingId", "markerCount", "sectionCount", "questionCount" }`.
+
+`markers` on the lecture are the unclear-audio markers that were published with the notes. Everyone can read them. Marker: `{ "id": "mk_001", "segmentId": "seg_002", "startSec", "endSec", "reason": "low_confidence" | "no_speech" | "inaudible_text" | "manual", "source": "auto" | "editor", "note": "" }`. Automatic markers come from the transcription (confidence under 0.55, a high no-speech probability, or text that says it was inaudible). A segment with no confidence data is never marked. A marker only flags a passage. It never changes the transcript.
+
+`GET /v1/lectures/{lectureId}/review` (editor or owner)
+
+Response `200`: `{ "review": { ...summary, "publishedRevision", "selection", "cleanup", "transcript", "notes", "questions", "markers", "reasons" } }`. `404` `no_review` when nothing is waiting.
+
+`PUT /v1/lectures/{lectureId}/review/markers` (editor or owner)
+
+Request: `{ "markers": [{ "id": "mk_001", "segmentId": "seg_002", "note": "Check the board photo." }] }`. The list replaces the draft's markers. An item that matches an existing marker keeps its reason and source. Any other item is a manual marker. One marker per segment, at most 200, note at most 280 characters. Bad input returns `400` and changes nothing. Response `200`: `{ "review": { ... } }`.
+
+`POST /v1/lectures/{lectureId}/review/publish` (editor or owner)
+
+Request: `{ "anyway": false }`. If the draft still has markers and `anyway` is not `true`, the reply is `409` `unclear_audio_markers` with `details.markerCount`, and nothing changes. Otherwise the draft is published in one step: `revision` goes up by one, transcript, notes, questions, cleanup, selection and markers replace the old ones together, and `publishedAt` and `publishedBy` are set. `409` `stale_review` if a newer revision was published after the draft was made. `409` `lecture_processing` while a job runs. Response `200`: `{ "lecture": { ... } }`.
+
+`DELETE /v1/lectures/{lectureId}/review` (editor or owner) discards the draft and leaves the published pack alone. Response `204`.
 
 There is no `POST .../selection`. Changing the published recording is always a reprocess with `recordingId`.
 
@@ -307,6 +329,7 @@ Current target for offline use: extract the zip and open `index.html` in a lapto
 2. Class workspace. Class name, subjects with their lessons and status, Create lesson, Add subject (editor), People and roles (editor, owner), Copy invite link (editor, owner; the link uses a `#token=` fragment). Members see a plain note that only editors publish. Empty state: "No lessons yet. Create one and upload a recording."
 3. Lecture capture, upload, and compare. Before any record or upload, a required checkbox: "I have permission from the lecturer and anyone clearly recorded to use this audio and these photos for this class demo." Leave Record and Upload disabled until it is checked. This is a UI consent step, not legal clearance. We do not claim it is. Offer Record and Upload. Record must be started by a user click. It needs a secure context (HTTPS or localhost) and microphone permission. Use `MediaRecorder` with a MIME type the browser actually reports as supported, preferring `audio/mp4` when `MediaRecorder.isTypeSupported` says so, otherwise `audio/webm` or `audio/ogg`. If Record is not available (no API, no permission, insecure page, or no supported MIME), hide or disable it and say to use Upload instead. Check size and duration before send. Upload up to 3 recordings and optional board photos (each photo needs a timestamp in seconds or mm:ss). Start Process. Poll `GET .../job` and stop only when `job.status` is `succeeded` or `failed`. Refresh `GET .../lectures/{id}` to show `job.stage`, quality cards, flags, and the short reason. Highlight the published pick, and show a pending pick separately if `pendingRecordingId` is set. A student may choose another recording and confirm Reprocess (`{ "recordingId" }`). If flags include `possibly_incomplete` or `suspect`, warn them to listen first. Disable upload, record, and reprocess while `job.status` is `queued` or `running`.
 4. Notes and quiz. Play published selected audio (toggle original and cleaned when both exist) using blob object URLs from `GET /v1/media/{assetId}`. Revoke those URLs when leaving the screen. Each note section has a source control. Tapping it seeks the audio and highlights the segment text. Photos appear near their timestamp and are tappable to jump there (also via blob URLs). Quiz: choose an answer, then show precomputed correct or incorrect feedback and the explanation. A source control jumps to the segment. Do not fetch new AI text here. If a reprocess is running or has failed, keep showing the published revision and say so clearly.
+4b. Review (editors and owner). After Process, the editor opens the review before anything is published. It shows the transcript with unclear passages marked and the reason, the draft notes with their sources, and the practice questions. The editor can play a passage, keep or remove a marker, add a marker with a note, then Publish. If markers remain, the button reads "Publish anyway with N unclear passages" and says what that means. Discard leaves the published notes as they were. Members see the last published notes, with unclear passages marked, and a plain line while an editor is reviewing.
 5. Offline download. Enable the button when `export.available` is true. Fetch the zip with the invite-token header and save the blob. Tell the student to extract the zip and open `index.html` in a laptop browser. Do not promise phone opening until that is tested.
 
 Honest states:
@@ -331,6 +354,7 @@ Also mock locally (not API): `draft` with one unranked recording; `processing` a
 
 ## Changelog
 
+- 2026-11-28: Editor review before publish. `review` option on Process and Reprocess, held draft, `GET/PUT/POST/DELETE` review routes, unclear-audio markers (automatic and editor-made), publish or publish anyway, `publishedAt`, `publishedBy`, `markers` and `review` on the lecture, optional `confidence` and `noSpeechProb` on transcript segments, job stage `review`. A failed review never changes the published pack. Without `review`, Process and Reprocess publish at once as before.
 - 2026-11-28: Class > Subject > Lesson, and roles. Added `owner`, `editor` and `member`, personal member tokens (`X-Member-Token`), `subjects`, `GET/PUT .../members`, `POST .../subjects`, `viewer` on the lecture, and `403 forbidden` and `409 name_taken`. Only editors and the owner publish (Process, Reprocess). Existing classes migrate in place with no lost lectures. The invitation alone now means an unnamed member (configurable with `LECTIO_LEGACY_INVITE_ROLE`).
 - 2026-11-28: Full-length lectures. The 3-minute cap is removed (duration cap is now optional and off by default). Audio size cap raised from 20 MB to 150 MB. Photo size cap stays 20 MB. Chunked, resumable upload routes added. Long recordings are transcribed in pieces and summarised in windows. Cleaned audio for recordings over 15 minutes is AAC (`audio/mp4`) instead of WAV. Routes and fields from v0.1 are unchanged.
 - 2026-11-10: Documentation wording updated so the contract describes the product and API, not a competition or personal assignment. API names, routes, and behavior are unchanged.
