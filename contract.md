@@ -272,6 +272,28 @@ Request: `{ "anyway": false }`. If the draft still has markers and `anyway` is n
 
 There is no `POST .../selection`. Changing the published recording is always a reprocess with `recordingId`.
 
+#### Flags and versions
+
+Any member can flag a published note, and editors and the owner close the flag. A flag belongs to one note section (`notes.sections[].id`) in one revision.
+
+`POST /v1/lectures/{lectureId}/flags` (any member)
+
+Request: `{ "noteId": "note_2", "reason": "wrong", "comment": "optional, up to 500 characters" }`. `reason` is `wrong` | `unclear` | `missing_source` | `other`. Response `201`: `{ "flag": { "id", "lectureId", "noteId", "noteHeading", "revision", "createdBy", "reason", "comment", "status": "open", "outcome": null, "resolvedBy", "resolvedAt", "resolutionNote", "createdAt" } }`. Errors: `409` `not_published` before the first published revision, `404` `note_not_found`, `409` `already_flagged` (one open flag per member per note), `429` `too_many_flags` (20 open flags per member per lesson).
+
+`GET /v1/lectures/{lectureId}/flags?status=open|resolved|all`
+
+Editors and the owner receive every flag. A member receives only their own. Response `200`: `{ "flags": [ ... ] }`.
+
+`POST /v1/lectures/{lectureId}/flags/{flagId}/resolve` (editor or owner)
+
+Request: `{ "outcome": "kept", "note": "optional, up to 280 characters" }`. `outcome` is `kept` (the note is correct) or `will_reprocess` (an editor will process the lesson again). Response `200`: `{ "flag": { ... } }`. `409` `already_resolved` when the flag is closed. When a new revision is published, every open flag on the lesson is closed automatically with outcome `replaced`.
+
+`lecture.flags` is `{ "open": <number or null>, "byNote": { "<noteId>": <count> } or null, "mine": [ { "id", "noteId", "status", "reason", "outcome" } ] }`. `open` and `byNote` are filled for editors and the owner only. `mine` lists the flags the viewer made.
+
+`GET /v1/lectures/{lectureId}/version` (no token)
+
+Response `200`: `{ "lectureId", "revision", "publishedAt" }` and nothing else, with `Access-Control-Allow-Origin: *` and `Cache-Control: no-store`. The lesson id is unguessable and the reply carries no lesson content. It exists so a pack opened from a file on disk can ask whether a newer version exists without any credentials. `404` for an unknown lesson.
+
 `GET /v1/lectures/{lectureId}/job`
 
 Response `200`: `{ "job": { ... } }`. Poll about every 2 seconds while `job.status` is `queued` or `running`. Stop when `job.status` is `succeeded` or `failed`. Then refresh `GET /v1/lectures/{id}` once.
@@ -321,6 +343,8 @@ manifest.json    (companion for tools only; the reader must not fetch this)
 
 The frontend delivers `offline-reader/index.html`, `offline-reader/assets/reader.js`, and `offline-reader/assets/reader.css`, including a placeholder script tag and a comment that the backend will replace the tag body with the escaped manifest. The backend packages the zip after those files are present: inject manifest, copy media, add `manifest.json` as a tools copy.
 
+Version notice. `lecture.pack` in the embedded manifest is `{ "revision", "publishedAt", "builtAt", "versionCheckUrl" }`. `versionCheckUrl` points at the public `GET /v1/lectures/{id}/version`; the base is `LECTIO_PUBLIC_URL` when set, otherwise the address the request came in on. When the reader opens with a connection it asks that URL (no credentials, 6 second limit) and shows one of: a newer revision exists, you have the latest, you are offline, or Lectio could not be reached. Without a connection the pack opens normally and says it could not check. The pack never contains tokens, and `viewer`, `review` and `flags` are removed from it. Published unclear-audio markers are kept, so the reader marks those passages. Flagging a note needs a connection and is not part of the pack.
+
 Current target for offline use: extract the zip and open `index.html` in a laptop browser, including airplane mode. Opening an extracted zip on a phone varies by device and browser. Do not claim that path works until it is tested. A PWA install is optional later and is not promised.
 
 ## Frontend screens (mobile-first)
@@ -330,6 +354,7 @@ Current target for offline use: extract the zip and open `index.html` in a lapto
 3. Lecture capture, upload, and compare. Before any record or upload, a required checkbox: "I have permission from the lecturer and anyone clearly recorded to use this audio and these photos for this class demo." Leave Record and Upload disabled until it is checked. This is a UI consent step, not legal clearance. We do not claim it is. Offer Record and Upload. Record must be started by a user click. It needs a secure context (HTTPS or localhost) and microphone permission. Use `MediaRecorder` with a MIME type the browser actually reports as supported, preferring `audio/mp4` when `MediaRecorder.isTypeSupported` says so, otherwise `audio/webm` or `audio/ogg`. If Record is not available (no API, no permission, insecure page, or no supported MIME), hide or disable it and say to use Upload instead. Check size and duration before send. Upload up to 3 recordings and optional board photos (each photo needs a timestamp in seconds or mm:ss). Start Process. Poll `GET .../job` and stop only when `job.status` is `succeeded` or `failed`. Refresh `GET .../lectures/{id}` to show `job.stage`, quality cards, flags, and the short reason. Highlight the published pick, and show a pending pick separately if `pendingRecordingId` is set. A student may choose another recording and confirm Reprocess (`{ "recordingId" }`). If flags include `possibly_incomplete` or `suspect`, warn them to listen first. Disable upload, record, and reprocess while `job.status` is `queued` or `running`.
 4. Notes and quiz. Play published selected audio (toggle original and cleaned when both exist) using blob object URLs from `GET /v1/media/{assetId}`. Revoke those URLs when leaving the screen. Each note section has a source control. Tapping it seeks the audio and highlights the segment text. Photos appear near their timestamp and are tappable to jump there (also via blob URLs). Quiz: choose an answer, then show precomputed correct or incorrect feedback and the explanation. A source control jumps to the segment. Do not fetch new AI text here. If a reprocess is running or has failed, keep showing the published revision and say so clearly.
 4b. Review (editors and owner). After Process, the editor opens the review before anything is published. It shows the transcript with unclear passages marked and the reason, the draft notes with their sources, and the practice questions. The editor can play a passage, keep or remove a marker, add a marker with a note, then Publish. If markers remain, the button reads "Publish anyway with N unclear passages" and says what that means. Discard leaves the published notes as they were. Members see the last published notes, with unclear passages marked, and a plain line while an editor is reviewing.
+4c. Flags and updates. Every note has "Flag this note" (reason and optional details). The member sees the state of their own flags, including "replaced by a newer version". Editors and the owner see a panel of open flags at the top of the notes, with a count beside each flagged note, and close each with "the note is correct" or "I will process this lesson again", with an optional reply. While a lesson is open the app checks `GET /v1/lectures/{id}/version` about once a minute and when the tab regains focus or the device comes back online. When a newer revision exists it shows a banner with "Load the new version" and announces it to screen readers. It never replaces what is on screen without the reader choosing to.
 5. Offline download. Enable the button when `export.available` is true. Fetch the zip with the invite-token header and save the blob. Tell the student to extract the zip and open `index.html` in a laptop browser. Do not promise phone opening until that is tested.
 
 Honest states:
@@ -354,6 +379,7 @@ Also mock locally (not API): `draft` with one unranked recording; `processing` a
 
 ## Changelog
 
+- 2026-11-28: Note flags and newer-version notice. `POST/GET /v1/lectures/{id}/flags`, `POST .../flags/{flagId}/resolve`, `lecture.flags`, public `GET /v1/lectures/{id}/version`, `lecture.pack` in the offline manifest, version check in the offline reader, unclear-audio markers shown in the reader. Errors `not_published`, `note_not_found`, `already_flagged`, `too_many_flags`, `already_resolved`. Schema version 4.
 - 2026-11-28: Editor review before publish. `review` option on Process and Reprocess, held draft, `GET/PUT/POST/DELETE` review routes, unclear-audio markers (automatic and editor-made), publish or publish anyway, `publishedAt`, `publishedBy`, `markers` and `review` on the lecture, optional `confidence` and `noSpeechProb` on transcript segments, job stage `review`. A failed review never changes the published pack. Without `review`, Process and Reprocess publish at once as before.
 - 2026-11-28: Class > Subject > Lesson, and roles. Added `owner`, `editor` and `member`, personal member tokens (`X-Member-Token`), `subjects`, `GET/PUT .../members`, `POST .../subjects`, `viewer` on the lecture, and `403 forbidden` and `409 name_taken`. Only editors and the owner publish (Process, Reprocess). Existing classes migrate in place with no lost lectures. The invitation alone now means an unnamed member (configurable with `LECTIO_LEGACY_INVITE_ROLE`).
 - 2026-11-28: Full-length lectures. The 3-minute cap is removed (duration cap is now optional and off by default). Audio size cap raised from 20 MB to 150 MB. Photo size cap stays 20 MB. Chunked, resumable upload routes added. Long recordings are transcribed in pieces and summarised in windows. Cleaned audio for recordings over 15 minutes is AAC (`audio/mp4`) instead of WAV. Routes and fields from v0.1 are unchanged.

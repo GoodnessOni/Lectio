@@ -1,5 +1,15 @@
 # Lectio backend changelog
 
+## 2026-11-28 (Africa/Lagos) - note flags and newer-version notice
+
+- Members flag a published note (`POST /v1/lectures/{id}/flags`). Editors and the owner list flags and close them with `kept` or `will_reprocess`. Publishing a new revision closes every open flag with outcome `replaced`.
+- Limits: one open flag per member per note, 20 open flags per member per lesson.
+- Public `GET /v1/lectures/{id}/version` returns only the revision and publish time, so a saved pack can check for a newer version.
+- Offline pack: `lecture.pack` metadata (revision, publish time, build time, version check URL). Tokens, viewer, review and flags are not included. The reader shows the version state and the published unclear-audio markers.
+- `LECTIO_PUBLIC_URL` sets the address written into packs.
+- Schema version 4: `flags` table. Migration runs on start.
+- New tests in `tests/test_flags.py`.
+
 ## 2026-11-28 (Africa/Lagos) - editor review and unclear-audio markers
 
 - `review: true` on Process and Reprocess holds the finished result as a draft for an editor. The published pack is not touched until an editor publishes.
