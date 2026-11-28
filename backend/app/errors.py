@@ -8,21 +8,27 @@ from starlette.requests import Request
 
 
 class AppError(Exception):
-    def __init__(self, status_code: int, code: str, message: str, retryable: bool = False):
+    def __init__(
+        self, status_code: int, code: str, message: str, retryable: bool = False, details: dict | None = None
+    ):
         self.status_code = status_code
         self.code = code
         self.message = message
         self.retryable = retryable
+        self.details = details
         super().__init__(message)
 
     def as_body(self) -> dict:
-        return {
+        body = {
             "error": {
                 "code": self.code,
                 "message": self.message,
                 "retryable": self.retryable,
             }
         }
+        if self.details:
+            body["error"]["details"] = self.details
+        return body
 
 
 def http_error(status_code: int, code: str, message: str, retryable: bool = False) -> AppError:

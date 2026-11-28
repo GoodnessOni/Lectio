@@ -5,14 +5,17 @@ from __future__ import annotations
 import json
 import logging
 import math
+import asyncio
 import re
+import shutil
 from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any
 
-from fastapi import FastAPI, File, Form, Request, UploadFile
+from fastapi import FastAPI, File, Form, Query, Request, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse, Response
+from starlette.concurrency import run_in_threadpool
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
 from . import audio, exporter, storage, store
@@ -29,6 +32,7 @@ from .ids import new_id
 from .pipeline import JobRunner, Pipeline
 from .provider import provider_from_settings
 from .sniff import SniffError, sniff_audio, sniff_image
+from .uploads import UploadSession, UploadStore
 from .store import serialize_job, serialize_lecture, serialize_photo, serialize_recording
 
 log = logging.getLogger("lectio")
@@ -96,7 +100,7 @@ class BodyLimitMiddleware:
             {
                 "error": {
                     "code": "file_too_large",
-                    "message": "The request is larger than the demo upload limit.",
+                    "message": "The request is larger than the upload limit.",
                     "retryable": False,
                 }
             }
@@ -203,7 +207,24 @@ def _lecture_payload(request: Request, lecture: dict, course_code: str) -> dict:
     )
 
 
-async def _read_capped(request: Request, upload: UploadFile, max_bytes: int) -> bytes:
+def _mb(num_bytes: int) -> str:
+    value = num_bytes / (1024 * 1024)
+    return f"{value:.0f}" if value >= 10 or value == int(value) else f"{value:.1f}"
+
+
+HEAD_BYTES = 16 * 1024
+
+
+async def _stream_to_temp(
+    request: Request, upload: UploadFile, max_bytes: int, tmp_dir: Path
+) -> tuple[Path, int, bytes]:
+    """Copy an uploaded file to disk in pieces. Memory use stays small for any size.
+
+    Returns (temp path, byte count, first HEAD_BYTES for type sniffing).
+    """
+    too_large = AppError(
+        400, "file_too_large", f"The file is larger than the {_mb(max_bytes)} MB limit."
+    )
     header = request.headers.get("content-length")
     if header:
         try:
@@ -213,20 +234,29 @@ async def _read_capped(request: Request, upload: UploadFile, max_bytes: int) -> 
         else:
             # Multipart includes extra wrapper bytes; still reject clearly oversized requests.
             if length > max_bytes + (1024 * 1024):
-                raise AppError(400, "file_too_large", "The file is larger than the 20 MB demo limit.")
-    chunks: list[bytes] = []
+                raise too_large
+    tmp_dir.mkdir(parents=True, exist_ok=True)
+    tmp = tmp_dir / f"{new_id('tmp')}.part"
     total = 0
-    while True:
-        piece = await upload.read(64 * 1024)
-        if not piece:
-            break
-        total += len(piece)
-        if total > max_bytes:
-            raise AppError(400, "file_too_large", "The file is larger than the 20 MB demo limit.")
-        chunks.append(piece)
-    if total == 0:
-        raise AppError(400, "invalid_request", "A file is required.")
-    return b"".join(chunks)
+    head = b""
+    try:
+        with tmp.open("wb") as out:
+            while True:
+                piece = await upload.read(256 * 1024)
+                if not piece:
+                    break
+                total += len(piece)
+                if total > max_bytes:
+                    raise too_large
+                if len(head) < HEAD_BYTES:
+                    head += piece[: HEAD_BYTES - len(head)]
+                out.write(piece)
+        if total == 0:
+            raise AppError(400, "invalid_request", "A file is required.")
+    except BaseException:
+        tmp.unlink(missing_ok=True)
+        raise
+    return tmp, total, head
 
 
 async def _optional_json(request: Request) -> dict:
@@ -277,12 +307,18 @@ def create_app(
         CORSMiddleware,
         allow_origins=list(settings.cors_origins),
         allow_credentials=False,
-        allow_methods=["GET", "POST", "DELETE", "OPTIONS"],
+        allow_methods=["GET", "POST", "PUT", "DELETE", "OPTIONS"],
         allow_headers=["X-Invite-Token", "Content-Type", "Accept"],
         max_age=600,
     )
     # Multipart wrapper bytes are allowed a 1 MB margin on top of the file cap.
     app.add_middleware(BodyLimitMiddleware, max_bytes=settings.max_upload_bytes + (1024 * 1024))
+    uploads = UploadStore(settings.data_dir / "uploads", settings.upload_session_ttl_sec)
+    uploads.purge_expired()
+    app.state.uploads = uploads
+    tmp_dir = settings.data_dir / "tmp"
+    shutil.rmtree(tmp_dir, ignore_errors=True)  # leftovers from an interrupted request
+    upload_locks: dict[str, asyncio.Lock] = {}
     app.add_exception_handler(AppError, app_error_handler)
     app.add_exception_handler(StarletteHTTPException, http_exception_handler)
     app.add_exception_handler(Exception, unhandled_error_handler)
@@ -381,6 +417,70 @@ def create_app(
             store.delete_lecture(db, settings.media_dir, lecture_id)
         return Response(status_code=204)
 
+    def _register_recording(
+        cls: dict, lecture_id: str, tmp: Path, head: bytes, size: int, uploaded_by: str, file_name: str
+    ) -> dict:
+        """Validate a fully received audio file and attach it to the lecture.
+
+        Blocking (ffprobe and ffmpeg run here), so callers use run_in_threadpool.
+        The temp file is always consumed: moved into media on success, deleted on any failure.
+        """
+        path: Path | None = None
+        try:
+            try:
+                mime = sniff_audio(head)
+            except SniffError as exc:
+                raise AppError(400, "unsupported_type", exc.message) from exc
+            asset_id = new_id("ast")
+            rel = storage.asset_rel_path(cls["id"], asset_id, mime)
+            path = storage.resolve(settings.media_dir, rel)
+            path.parent.mkdir(parents=True, exist_ok=True)
+            shutil.move(str(tmp), str(path))
+            try:
+                duration = audio.probe_duration_sec(path)
+                # Confirm ffmpeg can actually decode samples, not just read a header.
+                audio.verify_decodable(path, duration)
+            except DecodeError as exc:
+                raise AppError(400, "unsupported_type", exc.message) from exc
+            if (
+                settings.max_duration_sec > 0
+                and duration > settings.max_duration_sec + settings.duration_tolerance_sec
+            ):
+                raise AppError(
+                    400,
+                    "duration_too_long",
+                    f"Each recording can be at most {settings.max_duration_sec // 60} minutes.",
+                )
+            # Re-check limit inside the write lock so two concurrent uploads cannot sneak past it.
+            with db.immediate():
+                lecture = store.lecture_by_id(db, lecture_id)
+                if lecture is None or lecture["class_id"] != cls["id"]:
+                    raise AppError(404, "not_found", "Lecture not found.")
+                if _lecture_processing(db, lecture):
+                    raise AppError(409, "lecture_processing", "This lecture is already being processed.")
+                recs = store.recordings_for(db, lecture_id)
+                if len(recs) >= settings.max_recordings:
+                    raise AppError(400, "recording_limit", _recording_limit_message())
+                store.add_asset(db, asset_id, cls["id"], lecture_id, "recording", mime, rel, size)
+                rec = store.add_recording(
+                    db, lecture_id, uploaded_by, file_name, mime, round(duration, 3), size, asset_id
+                )
+            return rec
+        except BaseException:
+            tmp.unlink(missing_ok=True)
+            if path is not None:
+                path.unlink(missing_ok=True)
+            raise
+
+    def _recording_limit_message() -> str:
+        return f"This lecture already has the maximum of {settings.max_recordings} recordings."
+
+    def _guard_new_recording(lecture: dict, lecture_id: str) -> None:
+        if _lecture_processing(db, lecture):
+            raise AppError(409, "lecture_processing", "This lecture is already being processed.")
+        if len(store.recordings_for(db, lecture_id)) >= settings.max_recordings:
+            raise AppError(400, "recording_limit", _recording_limit_message())
+
     @app.post("/v1/lectures/{lecture_id}/recordings", status_code=201)
     async def upload_recording(
         request: Request,
@@ -390,56 +490,141 @@ def create_app(
     ):
         cls, lecture = _require_lecture(request, lecture_id)
         uploaded_by = _clean_text(uploadedBy, "uploadedBy", max_len=80)
-        if _lecture_processing(db, lecture):
-            raise AppError(409, "lecture_processing", "This lecture is already being processed.")
-        recs = store.recordings_for(db, lecture_id)
-        if len(recs) >= settings.max_recordings:
-            raise AppError(400, "recording_limit", "This lecture already has the maximum of 3 recordings.")
-        data = await _read_capped(request, file, settings.max_upload_bytes)
-        try:
-            mime = sniff_audio(data)
-        except SniffError as exc:
-            raise AppError(400, "unsupported_type", exc.message) from exc
-        # Persist under an opaque name, then decode for duration.
-        asset_id = new_id("ast")
-        rel = storage.asset_rel_path(cls["id"], asset_id, mime)
-        path = storage.write_bytes(settings.media_dir, rel, data)
-        try:
-            duration = audio.probe_duration_sec(path)
-            # Confirm ffmpeg can actually decode samples, not just read a header.
-            audio.decode_pcm16_mono(path)
-        except DecodeError as exc:
-            path.unlink(missing_ok=True)
-            raise AppError(400, "unsupported_type", exc.message) from exc
-        if duration > settings.max_duration_sec + settings.duration_tolerance_sec:
-            path.unlink(missing_ok=True)
-            raise AppError(400, "duration_too_long", "Each recording can be at most 3 minutes in this demo.")
+        _guard_new_recording(lecture, lecture_id)
+        tmp, size, head = await _stream_to_temp(request, file, settings.max_upload_bytes, tmp_dir)
         original_name = _safe_filename(file.filename, "recording")
-        # Re-check limit inside the write lock so two concurrent uploads cannot sneak a 4th file.
-        with db.immediate():
-            lecture = store.lecture_by_id(db, lecture_id)
-            if lecture is None or lecture["class_id"] != cls["id"]:
-                path.unlink(missing_ok=True)
-                raise AppError(404, "not_found", "Lecture not found.")
-            if _lecture_processing(db, lecture):
-                path.unlink(missing_ok=True)
-                raise AppError(409, "lecture_processing", "This lecture is already being processed.")
-            recs = store.recordings_for(db, lecture_id)
-            if len(recs) >= settings.max_recordings:
-                path.unlink(missing_ok=True)
-                raise AppError(400, "recording_limit", "This lecture already has the maximum of 3 recordings.")
-            store.add_asset(db, asset_id, cls["id"], lecture_id, "recording", mime, rel, len(data))
-            rec = store.add_recording(
-                db,
-                lecture_id,
-                uploaded_by,
-                original_name,
-                mime,
-                round(duration, 3),
-                len(data),
-                asset_id,
-            )
+        rec = await run_in_threadpool(
+            _register_recording, cls, lecture_id, tmp, head, size, uploaded_by, original_name
+        )
         return {"recording": serialize_recording(rec, None)}
+
+    # ---- Chunked, resumable uploads (for full-length lectures) ----
+
+    def _upload_view(session: UploadSession) -> dict:
+        return {
+            "id": session.id,
+            "lectureId": session.lecture_id,
+            "fileName": session.file_name,
+            "sizeBytes": session.size_bytes,
+            "receivedBytes": session.received_bytes,
+            "chunkBytes": settings.max_chunk_bytes,
+        }
+
+    def _require_upload(request: Request, upload_id: str) -> tuple[dict, UploadSession]:
+        token = _require_token(request)
+        cls = _class_from_token(db, token)
+        session = uploads.get(upload_id)
+        if session is None or session.class_id != cls["id"]:
+            raise AppError(404, "not_found", "Upload not found.")
+        return cls, session
+
+    @app.post("/v1/lectures/{lecture_id}/uploads", status_code=201)
+    async def start_upload(request: Request, lecture_id: str):
+        cls, lecture = _require_lecture(request, lecture_id)
+        body = await _optional_json(request)
+        uploaded_by = _clean_text(body.get("uploadedBy"), "uploadedBy", max_len=80)
+        file_name = _safe_filename(_clean_text(body.get("fileName"), "fileName", max_len=300), "recording")
+        size = body.get("sizeBytes")
+        if isinstance(size, bool) or not isinstance(size, int) or size <= 0:
+            raise AppError(400, "invalid_request", "sizeBytes must be a positive integer.")
+        if size > settings.max_upload_bytes:
+            raise AppError(
+                400, "file_too_large", f"The file is larger than the {_mb(settings.max_upload_bytes)} MB limit."
+            )
+        _guard_new_recording(lecture, lecture_id)
+        uploads.purge_expired()
+        if uploads.open_sessions_for(lecture_id) >= 2 * settings.max_recordings:
+            raise AppError(
+                409, "too_many_uploads", "Too many unfinished uploads for this lecture. Cancel one and try again.",
+            )
+        session = uploads.create(cls["id"], lecture_id, uploaded_by, file_name, size)
+        return {"upload": _upload_view(session)}
+
+    @app.get("/v1/uploads/{upload_id}")
+    def get_upload(request: Request, upload_id: str):
+        _, session = _require_upload(request, upload_id)
+        return {"upload": _upload_view(session)}
+
+    @app.put("/v1/uploads/{upload_id}")
+    async def put_upload_chunk(request: Request, upload_id: str, offset: int = Query(..., ge=0)):
+        _, session = _require_upload(request, upload_id)
+        lock = upload_locks.setdefault(upload_id, asyncio.Lock())
+        async with lock:
+            session = uploads.get(upload_id)
+            if session is None:
+                raise AppError(404, "not_found", "Upload not found.")
+            if offset != session.received_bytes:
+                raise AppError(
+                    409,
+                    "upload_offset_mismatch",
+                    f"Expected offset {session.received_bytes}. Resume from there.",
+                    details={"receivedBytes": session.received_bytes},
+                )
+            remaining = session.size_bytes - session.received_bytes
+            allowed = min(settings.max_chunk_bytes, remaining)
+            header = request.headers.get("content-length")
+            if header and header.isdigit() and int(header) > allowed:
+                raise AppError(400, "file_too_large", "This chunk is larger than the allowed chunk size.")
+            part = uploads.part_path(upload_id)
+            written = 0
+            try:
+                with part.open("ab") as out:
+                    async for piece in request.stream():
+                        written += len(piece)
+                        if written > allowed:
+                            raise AppError(
+                                400, "file_too_large", "This chunk is larger than the allowed chunk size."
+                            )
+                        out.write(piece)
+                if written == 0:
+                    raise AppError(400, "invalid_request", "The chunk is empty.")
+            except BaseException:
+                # Roll back a partial chunk so the offset stays exact and the client can retry.
+                with part.open("r+b") as out:
+                    out.truncate(session.received_bytes)
+                raise
+            session = uploads.get(upload_id)
+        return {"upload": _upload_view(session)}
+
+    @app.post("/v1/uploads/{upload_id}/complete", status_code=201)
+    async def complete_upload(request: Request, upload_id: str):
+        cls, session = _require_upload(request, upload_id)
+        lock = upload_locks.setdefault(upload_id, asyncio.Lock())
+        async with lock:
+            session = uploads.get(upload_id)
+            if session is None:
+                raise AppError(404, "not_found", "Upload not found.")
+            if session.received_bytes != session.size_bytes:
+                raise AppError(
+                    409,
+                    "upload_incomplete",
+                    f"Received {session.received_bytes} of {session.size_bytes} bytes.",
+                    details={"receivedBytes": session.received_bytes},
+                )
+            lecture = store.lecture_by_id(db, session.lecture_id)
+            if lecture is None or lecture["class_id"] != cls["id"]:
+                uploads.discard(upload_id)
+                raise AppError(404, "not_found", "Lecture not found.")
+            part = uploads.part_path(upload_id)
+            with part.open("rb") as handle:
+                head = handle.read(HEAD_BYTES)
+            try:
+                rec = await run_in_threadpool(
+                    _register_recording, cls, session.lecture_id, part, head,
+                    session.size_bytes, session.uploaded_by, session.file_name,
+                )
+            finally:
+                # Success consumed the part file. On failure it is deleted too, so start a new upload.
+                uploads.discard(upload_id)
+                upload_locks.pop(upload_id, None)
+        return {"recording": serialize_recording(rec, None)}
+
+    @app.delete("/v1/uploads/{upload_id}", status_code=204)
+    def cancel_upload(request: Request, upload_id: str):
+        _require_upload(request, upload_id)
+        uploads.discard(upload_id)
+        upload_locks.pop(upload_id, None)
+        return Response(status_code=204)
 
     @app.post("/v1/lectures/{lecture_id}/photos", status_code=201)
     async def upload_photo(
@@ -456,14 +641,20 @@ def create_app(
         if timestamp < 0:
             raise AppError(400, "invalid_request", "timestampSec cannot be negative.")
         cap = _clean_text(caption, "caption", max_len=300, required=False) or None
-        data = await _read_capped(request, file, settings.max_upload_bytes)
+        tmp, size, head = await _stream_to_temp(request, file, settings.max_photo_bytes, tmp_dir)
         try:
-            mime = sniff_image(data)
-        except SniffError as exc:
-            raise AppError(400, "unsupported_type", exc.message) from exc
-        asset_id = new_id("ast")
-        rel = storage.asset_rel_path(cls["id"], asset_id, mime)
-        storage.write_bytes(settings.media_dir, rel, data)
+            try:
+                mime = sniff_image(head)
+            except SniffError as exc:
+                raise AppError(400, "unsupported_type", exc.message) from exc
+            asset_id = new_id("ast")
+            rel = storage.asset_rel_path(cls["id"], asset_id, mime)
+            dest = storage.resolve(settings.media_dir, rel)
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            shutil.move(str(tmp), str(dest))
+        except BaseException:
+            tmp.unlink(missing_ok=True)
+            raise
         original_name = _safe_filename(file.filename, "photo")
         with db.immediate():
             lecture = store.lecture_by_id(db, lecture_id)
@@ -473,7 +664,7 @@ def create_app(
             if _lecture_processing(db, lecture):
                 storage.delete_path(settings.media_dir, rel)
                 raise AppError(409, "lecture_processing", "This lecture is already being processed.")
-            store.add_asset(db, asset_id, cls["id"], lecture_id, "photo", mime, rel, len(data))
+            store.add_asset(db, asset_id, cls["id"], lecture_id, "photo", mime, rel, size)
             photo = store.add_photo(db, lecture_id, original_name, mime, timestamp, cap, asset_id)
         return {"photo": serialize_photo(photo)}
 

@@ -72,11 +72,22 @@ def probe_duration_sec(path: Path) -> float:
         raise DecodeError("The audio file could not be decoded.")
     try:
         duration = float((result.stdout or "").strip())
-    except ValueError as exc:
-        raise DecodeError("The audio file has no readable duration.") from exc
+    except ValueError:
+        # Browser recordings (Chrome WebM) carry no duration in the header: ffprobe prints N/A.
+        return duration_by_decoding(path)
     if not math.isfinite(duration) or duration <= 0:
-        raise DecodeError("The audio file has no usable duration.")
+        return duration_by_decoding(path)
     return duration
+
+
+def duration_by_decoding(path: Path) -> float:
+    """Measure duration by decoding to the end. Slower, but works when the header has none."""
+    total = 0
+    for block in iter_pcm16_blocks(path):
+        total += block.size
+    if total == 0:
+        raise DecodeError("The audio file has no usable duration.")
+    return total / SAMPLE_RATE
 
 
 def iter_pcm16_blocks(path: Path, duration_sec: float | None = None) -> Iterator[np.ndarray]:
@@ -322,7 +333,7 @@ def basic_cleanup(src: Path, dest: Path, duration_sec: float | None = None) -> b
     dest.parent.mkdir(parents=True, exist_ok=True)
     timeout = decode_timeout(duration_sec)
     codec_args = (
-        ["-c:a", "aac", "-b:a", "48k"] if dest.suffix.lower() == ".m4a" else []
+        ["-c:a", "aac", "-b:a", "32k"] if dest.suffix.lower() == ".m4a" else []
     )
     # Prefer FFT denoise + a gentle high-pass. Fall back if a filter is missing.
     filters = [
@@ -362,3 +373,28 @@ def basic_cleanup(src: Path, dest: Path, duration_sec: float | None = None) -> b
             dest.unlink()
     log.warning("basic cleanup skipped; no working ffmpeg filter or it timed out")
     return False
+
+
+def split_for_transcription(
+    src: Path, workdir: Path, chunk_sec: int, duration_sec: float | None = None
+) -> list[tuple[Path, float]]:
+    """Cut audio into mono 16 kHz Opus pieces of about chunk_sec seconds.
+
+    Returns (piece path, start offset in seconds). Pieces are small (24 kbps is about
+    10.8 MB per hour), far below the transcription service's file size limit.
+    """
+    workdir.mkdir(parents=True, exist_ok=True)
+    pattern = str(workdir / "piece_%04d.ogg")
+    result = _run(
+        [
+            "ffmpeg", "-v", "error", "-i", str(src), "-vn", "-ac", "1", "-ar", str(SAMPLE_RATE),
+            "-c:a", "libopus", "-b:a", "24k", "-application", "voip",
+            "-f", "segment", "-segment_time", str(int(chunk_sec)), "-reset_timestamps", "1",
+            pattern,
+        ],
+        timeout=decode_timeout(duration_sec),
+    )
+    pieces = sorted(workdir.glob("piece_*.ogg"))
+    if result.returncode != 0 or not pieces:
+        raise DecodeError("The audio could not be split for transcription.")
+    return [(path, float(index * int(chunk_sec))) for index, path in enumerate(pieces)]

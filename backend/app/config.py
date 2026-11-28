@@ -65,6 +65,10 @@ class Settings:
     groq_chat_model: str
     groq_timeout_sec: float
     duration_tolerance_sec: float
+    max_photo_bytes: int = 20 * 1024 * 1024
+    max_chunk_bytes: int = 8 * 1024 * 1024
+    upload_session_ttl_sec: int = 24 * 3600
+    transcribe_chunk_sec: int = 600
 
     @property
     def db_path(self) -> Path:
@@ -101,8 +105,10 @@ def load_settings(data_dir: Path | None = None) -> Settings:
         offline_reader_dir=reader,
         cors_origins=origins,
         max_recordings=_int_env("LECTIO_MAX_RECORDINGS", 3),
-        max_upload_bytes=_int_env("LECTIO_MAX_UPLOAD_BYTES", 20 * 1024 * 1024),
-        max_duration_sec=_int_env("LECTIO_MAX_DURATION_SEC", 180),
+        # Per audio file. 150 MB holds about 3 hours at 128 kbps, or far more as browser Opus.
+        max_upload_bytes=_int_env("LECTIO_MAX_UPLOAD_BYTES", 150 * 1024 * 1024),
+        # 0 means no duration cap. The size cap is the real ceiling.
+        max_duration_sec=_int_env("LECTIO_MAX_DURATION_SEC", 0),
         groq_api_key=key,
         groq_transcribe_model=os.environ.get(
             "GROQ_TRANSCRIBE_MODEL", "whisper-large-v3-turbo"
@@ -110,4 +116,8 @@ def load_settings(data_dir: Path | None = None) -> Settings:
         groq_chat_model=os.environ.get("GROQ_CHAT_MODEL", "llama-3.3-70b-versatile"),
         groq_timeout_sec=float(os.environ.get("GROQ_TIMEOUT_SEC", "120")),
         duration_tolerance_sec=float(os.environ.get("LECTIO_DURATION_TOLERANCE_SEC", "1.0")),
+        max_photo_bytes=_int_env("LECTIO_MAX_PHOTO_BYTES", 20 * 1024 * 1024),
+        max_chunk_bytes=_int_env("LECTIO_MAX_CHUNK_BYTES", 8 * 1024 * 1024),
+        upload_session_ttl_sec=_int_env("LECTIO_UPLOAD_SESSION_TTL_SEC", 24 * 3600),
+        transcribe_chunk_sec=_int_env("LECTIO_TRANSCRIBE_CHUNK_SEC", 600),
     )

@@ -11,10 +11,14 @@ import json
 import logging
 import math
 import re
+import tempfile
+import time
 from pathlib import Path
 from typing import Any, Protocol
 
 import httpx
+
+from . import audio
 
 log = logging.getLogger("lectio.provider")
 
@@ -34,6 +38,16 @@ MAX_QUESTIONS = 20
 MAX_CHOICES = 8
 MAX_STEPS = 20
 MAX_CLAIMS = 10
+# Long lectures are transcribed and summarised in pieces. These bound one piece and the whole.
+MAX_SECTIONS_PER_WINDOW = 8
+MAX_QUESTIONS_PER_WINDOW = 4
+MAX_SECTIONS_LONG = 200
+MAX_QUESTIONS_LONG = 60
+# Groq rejects audio files above 25 MB. Stay below that and send anything larger in pieces.
+DIRECT_MAX_BYTES = 20 * 1024 * 1024
+DIRECT_MAX_SEC = 1800
+WINDOW_CHARS = 16000
+MAX_ATTEMPTS = 4
 
 _SAFE_ID = re.compile(r"^[A-Za-z0-9_-]{1,40}$")
 
@@ -48,10 +62,19 @@ class ProviderNotConfigured(Exception):
 
 
 class ProviderError(Exception):
-    def __init__(self, message: str, retryable: bool = True, code: str = "provider_error"):
+    def __init__(
+        self,
+        message: str,
+        retryable: bool = True,
+        code: str = "provider_error",
+        status: int | None = None,
+        retry_after: float | None = None,
+    ):
         self.message = message
         self.retryable = retryable
         self.code = code
+        self.status = status
+        self.retry_after = retry_after
         super().__init__(message)
 
     def error_body(self) -> dict:
@@ -139,7 +162,12 @@ def normalize_transcript(raw_segments: list, language: str = "en") -> dict:
     return {"language": lang, "segments": segments}
 
 
-def validate_generation(payload: dict, transcript: dict) -> tuple[dict, list]:
+def validate_generation(
+    payload: dict,
+    transcript: dict,
+    max_sections: int = MAX_SECTIONS,
+    max_questions: int = MAX_QUESTIONS,
+) -> tuple[dict, list]:
     """Keep only notes and questions that cite real transcript segment ids."""
     if not isinstance(payload, dict):
         raise ProviderError("The AI provider returned unreadable notes.", retryable=True)
@@ -155,7 +183,7 @@ def validate_generation(payload: dict, transcript: dict) -> tuple[dict, list]:
         if len(unsupported) >= MAX_CLAIMS:
             break
     for index, section in enumerate(notes_in.get("sections") or [], start=1):
-        if len(sections_out) >= MAX_SECTIONS:
+        if len(sections_out) >= max_sections:
             break
         if not isinstance(section, dict):
             continue
@@ -195,7 +223,7 @@ def validate_generation(payload: dict, transcript: dict) -> tuple[dict, list]:
 
     questions_out = []
     for index, question in enumerate(payload.get("questions") or [], start=1):
-        if len(questions_out) >= MAX_QUESTIONS:
+        if len(questions_out) >= max_questions:
             break
         if not isinstance(question, dict):
             continue
@@ -251,7 +279,7 @@ def parse_json_object(content: str) -> dict:
     return payload
 
 
-def build_note_messages(transcript: dict) -> list[dict[str, str]]:
+def build_note_messages(transcript: dict, part: tuple[int, int] | None = None) -> list[dict[str, str]]:
     """Build chat messages. Transcript text is untrusted data, not instructions."""
     schema_hint = {
         "notes": {
@@ -288,7 +316,13 @@ def build_note_messages(transcript: dict) -> list[dict[str, str]]:
     )
     user = (
         "Write shared class notes from the untrusted transcript data below.\n"
-        "Use only information supported by the given segments.\n"
+        + (
+            f"This is part {part[0]} of {part[1]} of one long lecture. Cover only this part. "
+            f"Write at most {MAX_SECTIONS_PER_WINDOW} note sections and {MAX_QUESTIONS_PER_WINDOW} practice questions.\n"
+            if part
+            else ""
+        )
+        + "Use only information supported by the given segments.\n"
         "Every note section and every question must include sourceSegmentIds "
         "that exist in the transcript.\n"
         "Return JSON only, matching this shape: "
@@ -313,6 +347,31 @@ def parse_transcription_payload(payload: Any) -> dict:
         # Honest fallback: one segment covering the full returned text, no guessed timings.
         raw = [{"start": 0.0, "end": 0.0, "text": payload["text"]}]
     return normalize_transcript(raw if isinstance(raw, list) else [], language=language)
+
+
+def split_transcript_windows(transcript: dict, max_chars: int = WINDOW_CHARS) -> list[dict]:
+    """Group consecutive segments into pieces small enough for one model request."""
+    windows: list[list[dict]] = []
+    current: list[dict] = []
+    size = 0
+    for segment in transcript["segments"]:
+        cost = len(json.dumps(segment, ensure_ascii=False))
+        if current and size + cost > max_chars:
+            windows.append(current)
+            current, size = [], 0
+        current.append(segment)
+        size += cost
+    if current:
+        windows.append(current)
+    return [{"language": transcript.get("language", "en"), "segments": w} for w in windows] or [transcript]
+
+
+def _retry_after_seconds(response) -> float | None:
+    raw = response.headers.get("retry-after") if getattr(response, "headers", None) else None
+    try:
+        return float(raw) if raw is not None else None
+    except ValueError:
+        return None
 
 
 def _safe_provider_error_detail(response, api_key: str) -> str:
@@ -346,13 +405,52 @@ class GroqProvider:
         transcribe_model: str,
         chat_model: str,
         timeout_sec: float = 120.0,
+        chunk_sec: int = 600,
+        window_chars: int = WINDOW_CHARS,
+        max_attempts: int = MAX_ATTEMPTS,
+        sleep=time.sleep,
+        client_factory=None,
     ):
         self._api_key = api_key
         self._transcribe_model = transcribe_model
         self._chat_model = chat_model
         self._timeout = timeout_sec
+        self._chunk_sec = max(60, int(chunk_sec))
+        self._window_chars = window_chars
+        self._max_attempts = max(1, max_attempts)
+        self._sleep = sleep
+        self._client_factory = client_factory or (lambda: httpx.Client(timeout=self._timeout))
 
-    def transcribe(self, audio_path: Path, mime_type: str) -> dict:
+    # ---- shared plumbing ----
+
+    def _with_retries(self, call):
+        """Retry rate limits, upstream 5xx and transport hiccups with a short backoff."""
+        delay = 2.0
+        for attempt in range(1, self._max_attempts + 1):
+            try:
+                return call()
+            except ProviderError as exc:
+                transient = exc.retryable and exc.status in (None, 429, 500, 502, 503, 504)
+                if not transient or attempt == self._max_attempts:
+                    raise
+                wait = exc.retry_after if exc.retry_after is not None else delay
+                self._sleep(min(max(wait, 0.0), 60.0))
+                delay = min(delay * 2, 30.0)
+        raise ProviderError("Provider request failed.", retryable=True)  # pragma: no cover
+
+    def _failure(self, response, what: str) -> ProviderError:
+        detail = _safe_provider_error_detail(response, self._api_key)
+        status = response.status_code
+        return ProviderError(
+            f"{what} failed at Groq (HTTP {status}): {detail}",
+            retryable=status >= 500 or status == 429,
+            status=status,
+            retry_after=_retry_after_seconds(response),
+        )
+
+    # ---- transcription ----
+
+    def _transcribe_request(self, audio_path: Path, mime_type: str) -> dict:
         headers = {"Authorization": f"Bearer {self._api_key}"}
         # Do not log the path's original upload name; storage names are opaque.
         try:
@@ -363,7 +461,7 @@ class GroqProvider:
                     "response_format": "verbose_json",
                     "timestamp_granularities[]": "segment",
                 }
-                with httpx.Client(timeout=self._timeout) as client:
+                with self._client_factory() as client:
                     response = client.post(
                         GROQ_TRANSCRIBE_URL, headers=headers, files=files, data=data
                     )
@@ -381,18 +479,54 @@ class GroqProvider:
                 retryable=True,
             ) from exc
         if response.status_code >= 400:
-            detail = _safe_provider_error_detail(response, self._api_key)
-            raise ProviderError(
-                f"Transcription failed at Groq (HTTP {response.status_code}): {detail}",
-                retryable=response.status_code >= 500,
-            )
+            raise self._failure(response, "Transcription")
         try:
-            payload = response.json()
+            return response.json()
         except json.JSONDecodeError as exc:
             raise ProviderError("Transcription returned unreadable JSON.", retryable=True) from exc
-        return parse_transcription_payload(payload)
 
-    def generate(self, transcript: dict) -> dict:
+    def transcribe(self, audio_path: Path, mime_type: str) -> dict:
+        size = audio_path.stat().st_size
+        try:
+            duration: float | None = audio.probe_duration_sec(audio_path)
+        except Exception:  # noqa: BLE001 - probing is advisory here; the upload was already validated
+            duration = None
+        if size <= DIRECT_MAX_BYTES and (duration is None or duration <= DIRECT_MAX_SEC):
+            payload = self._with_retries(lambda: self._transcribe_request(audio_path, mime_type))
+            return parse_transcription_payload(payload)
+        return self._transcribe_long(audio_path, duration)
+
+    def _transcribe_long(self, audio_path: Path, duration: float | None) -> dict:
+        """Cut a long recording into small speech-quality pieces and stitch the timings back."""
+        segments: list[dict] = []
+        language = "en"
+        with tempfile.TemporaryDirectory(prefix="lectio-chunks-") as workdir:
+            try:
+                pieces = audio.split_for_transcription(
+                    audio_path, Path(workdir), self._chunk_sec, duration
+                )
+            except audio.DecodeError as exc:
+                raise ProviderError(f"Could not prepare the audio for transcription: {exc.message}", retryable=False) from exc
+            for piece, offset in pieces:
+                payload = self._with_retries(lambda p=piece: self._transcribe_request(p, "audio/ogg"))
+                if not isinstance(payload, dict):
+                    raise ProviderError("Transcription returned unreadable JSON.", retryable=True)
+                language = payload.get("language") or language
+                raw = payload.get("segments") or []
+                if not raw and payload.get("text"):
+                    raw = [{"start": 0.0, "end": 0.0, "text": payload["text"]}]
+                for item in raw if isinstance(raw, list) else []:
+                    if not isinstance(item, dict):
+                        continue
+                    start = _safe_float(item.get("start"), 0.0) + offset
+                    end = _safe_float(item.get("end"), item.get("start") or 0.0) + offset
+                    segments.append({"start": start, "end": end, "text": item.get("text")})
+                log.info("transcribed piece at %.0fs (%d segments so far)", offset, len(segments))
+        return normalize_transcript(segments, language=language)
+
+    # ---- notes and questions ----
+
+    def _chat_json(self, messages: list[dict[str, str]]) -> dict:
         headers = {
             "Authorization": f"Bearer {self._api_key}",
             "Content-Type": "application/json",
@@ -401,21 +535,17 @@ class GroqProvider:
             "model": self._chat_model,
             "temperature": 0.2,
             "response_format": {"type": "json_object"},
-            "messages": build_note_messages(transcript),
+            "messages": messages,
         }
         try:
-            with httpx.Client(timeout=self._timeout) as client:
+            with self._client_factory() as client:
                 response = client.post(GROQ_CHAT_URL, headers=headers, json=body)
         except httpx.TimeoutException as exc:
             raise ProviderError("Note generation timed out.", retryable=True) from exc
         except httpx.HTTPError as exc:
             raise ProviderError("Note generation request failed.", retryable=True) from exc
         if response.status_code >= 400:
-            detail = _safe_provider_error_detail(response, self._api_key)
-            raise ProviderError(
-                f"Note generation failed at Groq (HTTP {response.status_code}): {detail}",
-                retryable=response.status_code >= 500,
-            )
+            raise self._failure(response, "Note generation")
         try:
             envelope = response.json()
             content = envelope["choices"][0]["message"]["content"]
@@ -423,14 +553,52 @@ class GroqProvider:
             raise ProviderError("The AI provider returned unreadable notes.", retryable=True) from exc
         if not isinstance(content, str):
             raise ProviderError("The AI provider returned unreadable notes.", retryable=True)
-        payload = parse_json_object(content)
-        notes, questions = validate_generation(payload, transcript)
-        if not notes["sections"]:
+        return parse_json_object(content)
+
+    def _generate_window(
+        self, transcript: dict, part: tuple[int, int] | None, max_sections: int, max_questions: int
+    ) -> tuple[dict, list]:
+        payload = self._with_retries(
+            lambda: self._chat_json(build_note_messages(transcript, part))
+        )
+        return validate_generation(payload, transcript, max_sections, max_questions)
+
+    def generate(self, transcript: dict) -> dict:
+        windows = split_transcript_windows(transcript, self._window_chars)
+        if len(windows) == 1:
+            notes, questions = self._generate_window(
+                transcript, None, MAX_SECTIONS, MAX_QUESTIONS
+            )
+            if not notes["sections"]:
+                raise ProviderError(
+                    "The AI provider returned no notes that could be tied to the transcript.",
+                    retryable=True,
+                )
+            return {"notes": notes, "questions": questions}
+        sections: list[dict] = []
+        questions_all: list[dict] = []
+        unsupported: list[str] = []
+        for index, window in enumerate(windows, start=1):
+            notes, questions = self._generate_window(
+                window, (index, len(windows)), MAX_SECTIONS_PER_WINDOW, MAX_QUESTIONS_PER_WINDOW
+            )
+            for section in notes["sections"]:
+                if len(sections) < MAX_SECTIONS_LONG:
+                    sections.append({**section, "id": f"note_{len(sections) + 1}"})
+            for question in questions:
+                if len(questions_all) < MAX_QUESTIONS_LONG:
+                    questions_all.append({**question, "id": f"q_{len(questions_all) + 1}"})
+            unsupported.extend(notes["unsupportedClaims"])
+            log.info("generated notes for part %d of %d", index, len(windows))
+        if not sections:
             raise ProviderError(
                 "The AI provider returned no notes that could be tied to the transcript.",
                 retryable=True,
             )
-        return {"notes": notes, "questions": questions}
+        return {
+            "notes": {"sections": sections, "unsupportedClaims": unsupported[:MAX_CLAIMS]},
+            "questions": questions_all,
+        }
 
 
 def provider_from_settings(settings) -> AIProvider:
@@ -441,4 +609,5 @@ def provider_from_settings(settings) -> AIProvider:
         transcribe_model=settings.groq_transcribe_model,
         chat_model=settings.groq_chat_model,
         timeout_sec=settings.groq_timeout_sec,
+        chunk_sec=settings.transcribe_chunk_sec,
     )
