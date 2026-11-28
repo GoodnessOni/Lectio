@@ -6,6 +6,7 @@ from typing import Any
 
 from . import storage
 from .db import Database, dumps, loads
+from .review import review_summary
 from .ids import new_id, new_invite_token, new_member_token, utc_now
 
 
@@ -304,13 +305,19 @@ def job_is_active(job: dict | None) -> bool:
     return bool(job) and job["status"] in {"queued", "running"}
 
 
-def create_job(db: Database, lecture_id: str, revision: int, target_recording_id: str | None = None) -> dict:
+def create_job(
+    db: Database,
+    lecture_id: str,
+    revision: int,
+    target_recording_id: str | None = None,
+    review: bool = False,
+) -> dict:
     now = utc_now()
     job_id = new_id("job")
     db.execute(
-        "INSERT INTO jobs(id, lecture_id, status, stage, revision, target_recording_id, error_json, created_at, updated_at) "
-        "VALUES (?,?,?,?,?,?,?,?,?)",
-        (job_id, lecture_id, "queued", "queued", revision, target_recording_id, None, now, now),
+        "INSERT INTO jobs(id, lecture_id, status, stage, revision, target_recording_id, error_json, "
+        "created_at, updated_at, review) VALUES (?,?,?,?,?,?,?,?,?,?)",
+        (job_id, lecture_id, "queued", "queued", revision, target_recording_id, None, now, now, 1 if review else 0),
     )
     db.execute(
         "UPDATE lectures SET status = ?, current_job_id = ?, error_json = NULL, updated_at = ? WHERE id = ?",
@@ -356,13 +363,16 @@ def publish_success(
     selected_recording_id: str,
     selection_reason: str,
     export_size_bytes: int | None,
+    markers: list | None = None,
+    published_by: str | None = None,
 ) -> None:
     now = utc_now()
     db.execute(
         "UPDATE lectures SET status = ?, revision = ?, error_json = NULL, selection_json = ?, "
         "cleanup_json = ?, transcript_json = ?, notes_json = ?, questions_json = ?, "
         "pending_recording_id = NULL, pending_mode = NULL, pending_explanation = NULL, "
-        "export_size_bytes = ?, updated_at = ? WHERE id = ?",
+        "export_size_bytes = ?, updated_at = ?, markers_json = ?, published_at = ?, published_by = ?, "
+        "draft_json = NULL WHERE id = ?",
         (
             "ready",
             job["revision"],
@@ -373,6 +383,9 @@ def publish_success(
             dumps(questions),
             export_size_bytes,
             now,
+            dumps(markers or []),
+            now,
+            published_by,
             lecture["id"],
         ),
     )
@@ -385,6 +398,38 @@ def publish_success(
         (selection_reason, selected_recording_id),
     )
     update_job(db, job["id"], status="succeeded", stage="done", error=None)
+
+
+def save_draft(db: Database, lecture: dict, job: dict, draft: dict) -> None:
+    """Hold a finished job for editor review. The published pack is not touched."""
+    now = utc_now()
+    status = "ready" if (lecture.get("revision") or 0) >= 1 else "draft"
+    db.execute(
+        "UPDATE lectures SET draft_json = ?, status = ?, error_json = NULL, updated_at = ? WHERE id = ?",
+        (dumps(draft), status, now, lecture["id"]),
+    )
+    update_job(db, job["id"], status="succeeded", stage="review", error=None)
+
+
+def draft_for(lecture: dict) -> dict | None:
+    return loads(lecture.get("draft_json"))
+
+
+def set_draft(db: Database, lecture_id: str, draft: dict) -> None:
+    db.execute(
+        "UPDATE lectures SET draft_json = ?, updated_at = ? WHERE id = ?",
+        (dumps(draft), utc_now(), lecture_id),
+    )
+
+
+def discard_draft(db: Database, lecture_id: str) -> None:
+    status = db.execute("SELECT revision FROM lectures WHERE id = ?", (lecture_id,)).fetchone()
+    state = "ready" if status and (status["revision"] or 0) >= 1 else "draft"
+    db.execute(
+        "UPDATE lectures SET draft_json = NULL, status = ?, pending_recording_id = NULL, pending_mode = NULL, "
+        "pending_explanation = NULL, updated_at = ? WHERE id = ? AND status != 'processing'",
+        (state, utc_now(), lecture_id),
+    )
 
 
 def publish_failure(db: Database, lecture: dict, job: dict, error: dict) -> None:
@@ -442,6 +487,7 @@ def serialize_job(job: dict | None) -> dict | None:
         "stage": job["stage"],
         "revision": job["revision"],
         "targetRecordingId": job["target_recording_id"],
+        "review": bool(job.get("review")),
         "error": loads(job["error_json"]) if job.get("error_json") else None,
     }
 
@@ -507,6 +553,7 @@ def serialize_lecture(
     course_code: str,
     subject: dict | None = None,
     viewer: dict | None = None,
+    include_review: bool = False,
 ) -> dict:
     recs = recordings_for(db, lecture["id"])
     photos = photos_for(db, lecture["id"])
@@ -533,6 +580,10 @@ def serialize_lecture(
         "subjectCode": subject["code"] if subject else course_code,
         "subjectTitle": subject["title"] if subject else None,
         "viewer": viewer,
+        "publishedAt": lecture.get("published_at"),
+        "publishedBy": lecture.get("published_by"),
+        "markers": loads(lecture.get("markers_json")) or [],
+        "review": review_summary(draft_for(lecture)) if include_review else None,
         "title": lecture["title"],
         "lectureDate": lecture["lecture_date"],
         "status": lecture["status"],

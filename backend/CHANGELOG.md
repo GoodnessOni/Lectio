@@ -1,5 +1,15 @@
 # Lectio backend changelog
 
+## 2026-11-28 (Africa/Lagos) - editor review and unclear-audio markers
+
+- `review: true` on Process and Reprocess holds the finished result as a draft for an editor. The published pack is not touched until an editor publishes.
+- Review routes: `GET`, `DELETE /v1/lectures/{id}/review`, `PUT .../review/markers`, `POST .../review/publish` (`anyway` publishes with markers still present).
+- Unclear-audio markers are created from transcription confidence and probable silence, and editors can add, remove and annotate them. Published markers are returned with the lecture and are visible to every member.
+- Transcript segments keep optional `confidence` and `noSpeechProb` when the transcription service returns them.
+- A failed review job, a refused publish and a discarded draft never change the last published pack.
+- Schema version 3: `jobs.review`, `lectures.draft_json`, `markers_json`, `published_at`, `published_by`.
+- New tests in `tests/test_review.py`.
+
 ## 2026-11-28 (Africa/Lagos) - subjects and roles
 
 - Class > Subject > Lesson. Each class has subjects, and each lesson sits in one subject.

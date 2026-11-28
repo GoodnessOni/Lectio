@@ -132,6 +132,19 @@ def _coerce_id_list(value: Any) -> list[str]:
     return []
 
 
+def _confidence(item: dict) -> float | None:
+    """0 to 1. Uses an explicit value, or the transcription model's average log probability."""
+    value = item.get("confidence")
+    if value is None and item.get("avg_logprob") is not None:
+        try:
+            value = math.exp(min(0.0, float(item["avg_logprob"])))
+        except (TypeError, ValueError, OverflowError):
+            return None
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value):
+        return None
+    return round(min(1.0, max(0.0, float(value))), 2)
+
+
 def normalize_transcript(raw_segments: list, language: str = "en") -> dict:
     if not isinstance(raw_segments, list):
         raise ProviderError("Transcription returned an unreadable segment list.", retryable=True)
@@ -148,14 +161,19 @@ def normalize_transcript(raw_segments: list, language: str = "en") -> dict:
             start = 0.0
         if end < start:
             end = start
-        segments.append(
-            {
-                "id": f"seg_{index:03d}",
-                "startSec": round(start, 3),
-                "endSec": round(end, 3),
-                "text": text,
-            }
-        )
+        segment = {
+            "id": f"seg_{index:03d}",
+            "startSec": round(start, 3),
+            "endSec": round(end, 3),
+            "text": text,
+        }
+        confidence = _confidence(item)
+        if confidence is not None:
+            segment["confidence"] = confidence
+        no_speech = item.get("no_speech_prob", item.get("noSpeechProb"))
+        if isinstance(no_speech, (int, float)) and not isinstance(no_speech, bool) and math.isfinite(no_speech):
+            segment["noSpeechProb"] = round(min(1.0, max(0.0, float(no_speech))), 2)
+        segments.append(segment)
     if not segments:
         raise ProviderError("Transcription returned no usable segments.", retryable=True)
     lang = _clip(language, 16) or "en"
@@ -520,7 +538,15 @@ class GroqProvider:
                         continue
                     start = _safe_float(item.get("start"), 0.0) + offset
                     end = _safe_float(item.get("end"), item.get("start") or 0.0) + offset
-                    segments.append({"start": start, "end": end, "text": item.get("text")})
+                    segments.append(
+                        {
+                            "start": start,
+                            "end": end,
+                            "text": item.get("text"),
+                            "avg_logprob": item.get("avg_logprob"),
+                            "no_speech_prob": item.get("no_speech_prob"),
+                        }
+                    )
                 log.info("transcribed piece at %.0fs (%d segments so far)", offset, len(segments))
         return normalize_transcript(segments, language=language)
 

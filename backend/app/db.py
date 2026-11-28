@@ -8,7 +8,7 @@ import threading
 from pathlib import Path
 from typing import Any, Iterable
 
-SCHEMA_VERSION = 2
+SCHEMA_VERSION = 3
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS schema_migrations (
@@ -179,7 +179,21 @@ def _migrate_v2(conn: sqlite3.Connection) -> None:
             )
 
 
-MIGRATIONS = [(2, _migrate_v2)]
+def _migrate_v3(conn: sqlite3.Connection) -> None:
+    """Editor review: a held draft, published markers, and who published when.
+
+    A job can now stop at review instead of publishing. The draft lives on the lecture, so the
+    published pack is never touched until an editor publishes.
+    """
+    _add_column(conn, "jobs", "review", "INTEGER NOT NULL DEFAULT 0")
+    _add_column(conn, "lectures", "draft_json", "TEXT")
+    _add_column(conn, "lectures", "markers_json", "TEXT")
+    _add_column(conn, "lectures", "published_at", "TEXT")
+    _add_column(conn, "lectures", "published_by", "TEXT")
+    conn.execute("UPDATE lectures SET published_at = updated_at WHERE revision >= 1 AND published_at IS NULL")
+
+
+MIGRATIONS = [(2, _migrate_v2), (3, _migrate_v3)]
 
 
 def _connect(path: Path) -> sqlite3.Connection:

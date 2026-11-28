@@ -18,7 +18,7 @@ from fastapi.responses import JSONResponse, Response
 from starlette.concurrency import run_in_threadpool
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
-from . import audio, exporter, storage, store
+from . import audio, exporter, review, storage, store
 from .audio import DecodeError
 from .config import Settings, load_settings
 from .db import Database
@@ -257,6 +257,7 @@ def _lecture_payload(request: Request, lecture: dict, course_code: str) -> dict:
         course_code=course_code,
         subject=subject,
         viewer=_viewer(request),
+        include_review=store.ROLE_RANK[_actor(request)["role"]] >= store.ROLE_RANK["editor"],
     )
 
 
@@ -792,7 +793,15 @@ def create_app(
             photo = store.add_photo(db, lecture_id, original_name, mime, timestamp, cap, asset_id)
         return {"photo": serialize_photo(photo)}
 
-    def _enqueue_process(lecture: dict, recording_id: str | None, *, is_reprocess: bool) -> dict:
+    def _review_flag(body: dict) -> bool:
+        value = body.get("review", False)
+        if not isinstance(value, bool):
+            raise AppError(400, "invalid_request", "review must be true or false.")
+        return value
+
+    def _enqueue_process(
+        lecture: dict, recording_id: str | None, *, is_reprocess: bool, hold_for_review: bool = False
+    ) -> dict:
         latest = store.latest_job(db, lecture["id"])
         with db.immediate():
             lecture = store.lecture_by_id(db, lecture["id"])
@@ -828,7 +837,7 @@ def create_app(
                 mode = "manual"
                 explanation = audio.manual_explanation()
             next_revision = (lecture["revision"] or 0) + 1
-            job = store.create_job(db, lecture["id"], next_revision, target)
+            job = store.create_job(db, lecture["id"], next_revision, target, review=hold_for_review)
             if target is not None:
                 store.set_pending(db, lecture["id"], target, mode, explanation)
         runner.submit(job["id"])
@@ -842,7 +851,9 @@ def create_app(
         recording_id = body.get("recordingId")
         if recording_id is not None:
             recording_id = _clean_text(recording_id, "recordingId", max_len=80)
-        job = _enqueue_process(lecture, recording_id, is_reprocess=False)
+        job = _enqueue_process(
+            lecture, recording_id, is_reprocess=False, hold_for_review=_review_flag(body)
+        )
         return {"job": job}
 
     @app.post("/v1/lectures/{lecture_id}/reprocess", status_code=202)
@@ -853,8 +864,110 @@ def create_app(
         recording_id = body.get("recordingId")
         if recording_id is not None:
             recording_id = _clean_text(recording_id, "recordingId", max_len=80)
-        job = _enqueue_process(lecture, recording_id, is_reprocess=True)
+        job = _enqueue_process(
+            lecture, recording_id, is_reprocess=True, hold_for_review=_review_flag(body)
+        )
         return {"job": job}
+
+    # ---- editor review of a processed lesson, before it is published ----
+
+    def _editor_lecture(request: Request, lecture_id: str, action: str) -> dict:
+        _cls, lecture = _require_lecture(request, lecture_id)
+        _require_role(request, "editor", action)
+        return lecture
+
+    def _review_payload(lecture: dict) -> dict:
+        draft = store.draft_for(lecture)
+        return {"review": review.review_detail(draft, lecture["revision"] or 0)}
+
+    @app.get("/v1/lectures/{lecture_id}/review")
+    def get_review(request: Request, lecture_id: str):
+        lecture = _editor_lecture(request, lecture_id, "open the review")
+        if store.draft_for(lecture) is None:
+            raise AppError(404, "no_review", "There is nothing waiting for review.")
+        return _review_payload(lecture)
+
+    @app.put("/v1/lectures/{lecture_id}/review/markers")
+    async def put_review_markers(request: Request, lecture_id: str):
+        lecture = _editor_lecture(request, lecture_id, "edit unclear-audio markers")
+        body = await _optional_json(request)
+        with db.immediate():
+            lecture = store.lecture_by_id(db, lecture_id)
+            draft = store.draft_for(lecture)
+            if draft is None:
+                raise AppError(404, "no_review", "There is nothing waiting for review.")
+            if _lecture_processing(db, lecture):
+                raise AppError(409, "lecture_processing", "This lecture is being processed. Try again when it finishes.")
+            draft["markers"] = review.apply_marker_edits(
+                body.get("markers"), draft["transcript"], draft["markers"]
+            )
+            store.set_draft(db, lecture_id, draft)
+            lecture = store.lecture_by_id(db, lecture_id)
+        return _review_payload(lecture)
+
+    @app.post("/v1/lectures/{lecture_id}/review/publish")
+    async def publish_review(request: Request, lecture_id: str):
+        lecture = _editor_lecture(request, lecture_id, "publish notes")
+        actor = _actor(request)
+        body = await _optional_json(request)
+        anyway = body.get("anyway", False)
+        if not isinstance(anyway, bool):
+            raise AppError(400, "invalid_request", "anyway must be true or false.")
+        with db.immediate():
+            lecture = store.lecture_by_id(db, lecture_id)
+            draft = store.draft_for(lecture)
+            if draft is None:
+                raise AppError(404, "no_review", "There is nothing waiting for review.")
+            if _lecture_processing(db, lecture):
+                raise AppError(409, "lecture_processing", "This lecture is being processed. Try again when it finishes.")
+            if (lecture["revision"] or 0) != draft["baseRevision"]:
+                raise AppError(
+                    409,
+                    "stale_review",
+                    "A newer version was published after this review was prepared. Discard it and process again.",
+                )
+            markers = draft["markers"]
+            if markers and not anyway:
+                raise AppError(
+                    409,
+                    "unclear_audio_markers",
+                    f"{len(markers)} passage{'s' if len(markers) != 1 else ''} still marked as unclear. "
+                    "Clear the markers, or publish anyway.",
+                    details={"markerCount": len(markers)},
+                )
+            recording_ids = {r["id"] for r in store.recordings_for(db, lecture_id)}
+            chosen = draft["selection"]["recordingId"]
+            if chosen not in recording_ids:
+                raise AppError(409, "stale_review", "The recording used for this review is no longer part of the lesson.")
+            job = store.job_by_id(db, draft["jobId"]) or store.create_job(db, lecture_id, draft["revision"])
+            job = {**job, "revision": draft["revision"]}
+            store.publish_success(
+                db,
+                lecture,
+                job,
+                selection=draft["selection"],
+                cleanup=draft["cleanup"],
+                transcript=draft["transcript"],
+                notes=draft["notes"],
+                questions=draft["questions"],
+                selected_recording_id=chosen,
+                selection_reason=draft["selectionReason"],
+                export_size_bytes=None,
+                markers=markers,
+                published_by=actor["name"],
+            )
+            lecture = store.lecture_by_id(db, lecture_id)
+        cls = store.class_by_id(db, lecture["class_id"])
+        return {"lecture": _lecture_payload(request, lecture, cls["course_code"])}
+
+    @app.delete("/v1/lectures/{lecture_id}/review", status_code=204)
+    def discard_review(request: Request, lecture_id: str):
+        lecture = _editor_lecture(request, lecture_id, "discard a review")
+        with db.immediate():
+            if _lecture_processing(db, store.lecture_by_id(db, lecture_id)):
+                raise AppError(409, "lecture_processing", "This lecture is being processed. Try again when it finishes.")
+            store.discard_draft(db, lecture_id)
+        return Response(status_code=204)
 
     @app.get("/v1/lectures/{lecture_id}/job")
     def get_job(request: Request, lecture_id: str):

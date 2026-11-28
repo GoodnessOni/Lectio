@@ -7,10 +7,10 @@ import queue
 import threading
 from pathlib import Path
 
-from . import audio, storage, store
+from . import audio, review, storage, store
 from .db import Database
 from .errors import AppError
-from .ids import new_id
+from .ids import new_id, utc_now
 from .provider import ProviderError, ProviderNotConfigured, validate_generation
 
 log = logging.getLogger("lectio.pipeline")
@@ -81,6 +81,26 @@ class Pipeline:
             }
             job = store.job_by_id(self.db, job_id)
             lecture = store.lecture_by_id(self.db, lecture["id"])
+            markers = review.detect_unclear(transcript)
+            if job.get("review"):
+                # Hold the result for an editor. The published pack stays exactly as it was.
+                draft = {
+                    "jobId": job_id,
+                    "createdAt": utc_now(),
+                    "baseRevision": lecture["revision"] or 0,
+                    "revision": job["revision"],
+                    "selection": selection,
+                    "selectionReason": mode,
+                    "cleanup": cleanup,
+                    "transcript": transcript,
+                    "notes": notes,
+                    "questions": questions,
+                    "markers": markers,
+                }
+                with self.db.immediate():
+                    store.save_draft(self.db, lecture, job, draft)
+                log.info("job %s is waiting for editor review (%d markers)", job_id, len(markers))
+                return
             export_size = None
             with self.db.immediate():
                 store.publish_success(
@@ -95,6 +115,7 @@ class Pipeline:
                     selected_recording_id=chosen,
                     selection_reason=mode,
                     export_size_bytes=export_size,
+                    markers=markers,
                 )
             log.info("job %s published revision %s", job_id, job["revision"])
         except ProviderNotConfigured as exc:
