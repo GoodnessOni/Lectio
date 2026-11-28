@@ -18,6 +18,11 @@ const state = {
   subjects: [],
   members: [],
   lessonSubjectId: '',
+  review: null,
+  reviewLoading: false,
+  reviewShown: 120,
+  confirmDiscard: false,
+  focusSelector: '',
   apiBaseUrl: localStorage.getItem(STORE.api) || window.LECTIO_CONFIG?.apiBaseUrl || '',
   extraRecordings: [],
   extraPhotos: [],
@@ -149,8 +154,14 @@ function saveMember(member) {
 }
 function setView(view) {
   if (state.recording && view !== 'capture') stopRecording();
-  if (!['notes','capture','quiz','offline'].includes(view)) $('#lecture-audio')?.pause();
-  if (view === 'people' && !canPublish()) view = 'workspace';
+  if (!['notes','capture','quiz','offline','review'].includes(view)) $('#lecture-audio')?.pause();
+  if ((view === 'people' || view === 'review') && !canPublish()) view = 'workspace';
+  if ((view === 'review') !== (state.view === 'review') && state.audioObjectUrl) {
+    // The review plays the draft's recording, which can differ from the published one.
+    URL.revokeObjectURL(state.audioObjectUrl);
+    state.audioObjectUrl = null;
+  }
+  if (view !== 'review') state.confirmDiscard = false;
   state.view = view;
   render();
   window.scrollTo({ top: 0, behavior: matchMedia('(prefers-reduced-motion: reduce)').matches ? 'auto' : 'smooth' });
@@ -185,14 +196,15 @@ function allPhotos() {
   return [...(state.lecture?.photos || []), ...state.extraPhotos];
 }
 function currentPublishedRecording() {
-  const id = state.lecture.selection?.recordingId;
+  const id = state.view === 'review' && state.review ? state.review.recordingId : state.lecture.selection?.recordingId;
   return allRecordings().find((recording) => recording.id === id) || null;
 }
 function selectedRecording() {
   return allRecordings().find((recording) => recording.id === state.selectedRecordingId) || null;
 }
 function getSegment(id) {
-  return (state.lecture.transcript?.segments || []).find((segment) => segment.id === id) || null;
+  const segments = state.view === 'review' && state.review ? state.review.transcript.segments : (state.lecture.transcript?.segments || []);
+  return segments.find((segment) => segment.id === id) || null;
 }
 function lectureStatusLabel(status) {
   return ({ ready:'Ready to study', draft:'Needs a recording', processing:'Preparing lecture', failed:'Needs attention' })[status] || 'Not started';
@@ -205,10 +217,11 @@ function statusClass(status) {
 function statusText() {
   const job = state.lecture.job;
   if (job?.status === 'running' || job?.status === 'queued') {
-    const stages = { queued:'Waiting to process', ranking:'Comparing recordings', selecting:'Choosing a source', cleaning:'Reducing background noise', transcribing:'Preparing transcript', generating:'Creating notes and questions', done:'Ready to study' };
+    const stages = { queued:'Waiting to process', ranking:'Comparing recordings', selecting:'Choosing a source', cleaning:'Reducing background noise', transcribing:'Preparing transcript', generating:'Creating notes and questions', review:'Waiting for editor review', done:'Ready to study' };
     return stages[job.stage] || 'Preparing lecture';
   }
-  if (job?.status === 'failed') return 'Needs attention';
+  if (job?.status === 'failed' && state.lecture.status !== 'ready') return 'Needs attention';
+  if (canPublish() && state.lecture.review?.available) return 'Draft waiting for review';
   const labels = { ready:'Ready to study', draft:'Needs a recording', processing:'Preparing lecture', failed:'Needs attention' };
   return labels[state.lecture.status] || 'Not started';
 }
@@ -260,11 +273,17 @@ function render() {
     else nextPlayer.addEventListener('loadedmetadata', restore, { once:true });
   }
   wireDynamicInputs();
+  if (state.focusSelector) {
+    const target = $(state.focusSelector);
+    state.focusSelector = '';
+    if (target) { target.setAttribute('tabindex', target.getAttribute('tabindex') ?? '-1'); target.focus({ preventScroll: true }); }
+  }
 }
 function renderWorkspaceShell(content) {
   const nav = [
     ['workspace','Class home'], ['notes','Lesson notes'], ['capture','Recordings'], ['quiz','Practice'], ['offline','Offline study']
   ];
+  if (canPublish() && (state.lecture?.review?.available || state.view === 'review')) nav.splice(3, 0, ['review', 'Review draft']);
   if (canPublish()) nav.push(['people','People and roles']);
   const courseLabel = state.classInfo?.title || 'Your class';
   return `
@@ -287,17 +306,18 @@ function renderViewContent() {
   if (state.view === 'offline') return state.lecture ? renderOffline() : renderNoLecture('Offline study pack');
   if (state.view === 'settings') return renderSettings();
   if (state.view === 'people') return renderPeople();
+  if (state.view === 'review') return state.lecture ? renderReview() : renderNoLecture('Review before publishing');
   return renderOverview();
 }
 function renderWorkspaceHeader(title, sub, actions = '') {
-  const inLesson = ['notes','capture','quiz','offline'].includes(state.view) && state.lecture;
+  const inLesson = ['notes','capture','quiz','offline','review'].includes(state.view) && state.lecture;
   const context = inLesson
     ? [state.lecture.subjectCode, state.classInfo?.title].filter(Boolean).join('. ')
     : (state.classInfo?.title || '');
   return `<div class="workspace-head"><div>${context ? `<p class="workspace-context">${esc(context)}</p>` : ''}<h1>${title}</h1><p>${sub}</p></div><div class="head-actions">${actions}</div></div>`;
 }
 function renderAudioDock() {
-  const lectureViews = ['notes','capture','quiz','offline'];
+  const lectureViews = ['notes','capture','quiz','offline','review'];
   if (!state.lecture || !lectureViews.includes(state.view)) return '';
   const originalAvailable = Boolean(audioAssetId('original'));
   const cleanedAvailable = Boolean(audioAssetId('cleaned'));
@@ -404,6 +424,158 @@ async function changeRole(name, role, select) {
     if (select && previous) select.value = previous;
   }
 }
+const MARKER_REASONS = {
+  low_confidence: 'The transcription was not confident about this passage.',
+  no_speech: 'This passage may not contain clear speech.',
+  inaudible_text: 'The transcript says this passage was unclear.',
+  manual: 'An editor flagged this passage.'
+};
+async function loadReview() {
+  if (!isApiMode() || !state.lecture || !canPublish()) return;
+  state.reviewLoading = true;
+  try {
+    const data = await apiRequest(`/v1/lectures/${encodeURIComponent(state.lecture.id)}/review`);
+    state.review = data.review;
+    state.reviewShown = 120;
+  } catch (error) {
+    if (error.code === 'no_review') state.review = null;
+    else toast(error.message);
+  }
+  state.reviewLoading = false;
+  if (state.view === 'review') render();
+}
+function setReviewStatus(message) {
+  const node = $('#review-status');
+  if (node) node.textContent = message;
+}
+async function saveMarkers(markers, { message = 'Markers saved.', focus = '' } = {}) {
+  try {
+    const data = await apiRequest(`/v1/lectures/${encodeURIComponent(state.lecture.id)}/review/markers`, {
+      method:'PUT', headers:{'Content-Type':'application/json'},
+      body: JSON.stringify({ markers: markers.map((m) => ({ id:m.id, segmentId:m.segmentId, note:m.note || '' })) })
+    });
+    state.review = data.review;
+    state.lecture.review = { ...(state.lecture.review || {}), markerCount: data.review.markers.length };
+    state.focusSelector = focus;
+    render();
+    setReviewStatus(message);
+  } catch (error) { setReviewStatus(error.message); }
+}
+function addMarker(segmentId) {
+  const existing = state.review.markers;
+  if (existing.some((m) => m.segmentId === segmentId)) return;
+  saveMarkers([...existing, { segmentId, note:'' }], { message: 'Marked as unclear.', focus:'#review-markers-heading' });
+}
+function removeMarker(markerId) {
+  saveMarkers(state.review.markers.filter((m) => m.id !== markerId), { message: 'Marker removed. That passage now counts as clear.', focus:'#review-markers-heading' });
+}
+function saveMarkerNote(markerId, note) {
+  const markers = state.review.markers.map((m) => m.id === markerId ? { ...m, note } : m);
+  return saveMarkers(markers, { message: 'Note saved.' });
+}
+async function publishReview() {
+  const count = state.review.markers.length;
+  try {
+    const data = await apiRequest(`/v1/lectures/${encodeURIComponent(state.lecture.id)}/review/publish`, {
+      method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify({ anyway: count > 0 })
+    });
+    state.lecture = data.lecture;
+    state.review = null;
+    state.remoteLectures = state.remoteLectures.map((row) => row.id === state.lecture.id ? { ...row, status:state.lecture.status, revision:state.lecture.revision } : row);
+    toast(count ? `Published with ${count} unclear ${count === 1 ? 'passage' : 'passages'} marked for the class.` : 'Published. The class can read the new notes now.');
+    setView('notes');
+  } catch (error) { setReviewStatus(error.message); }
+}
+async function discardReview() {
+  if (!state.confirmDiscard) {
+    state.confirmDiscard = true;
+    state.focusSelector = '#review-discard';
+    render();
+    return;
+  }
+  try {
+    await apiRequest(`/v1/lectures/${encodeURIComponent(state.lecture.id)}/review`, { method:'DELETE' });
+    state.review = null;
+    state.confirmDiscard = false;
+    const fresh = await apiRequest(`/v1/lectures/${encodeURIComponent(state.lecture.id)}`);
+    state.lecture = fresh.lecture;
+    toast('Draft discarded. The published notes are unchanged.');
+    setView('capture');
+  } catch (error) { setReviewStatus(error.message); }
+}
+function renderReview() {
+  const review = state.review;
+  if (!review) {
+    return `${renderWorkspaceHeader('Review before publishing', esc(state.lecture.title), '')}
+      <div class="empty-state"><h2>${state.reviewLoading ? 'Loading the draft.' : 'Nothing is waiting for review.'}</h2><p>${state.reviewLoading ? 'This takes a moment.' : 'Prepare notes from the recordings and the draft appears here before anything is published.'}</p><button class="button button-gold button-small" data-action="view" data-view="capture">Go to recordings</button></div>`;
+  }
+  const markers = review.markers;
+  const byId = new Map(markers.map((m) => [m.segmentId, m]));
+  const segments = review.transcript.segments;
+  const recording = allRecordings().find((r) => r.id === review.recordingId);
+  const published = review.publishedRevision ? `The class currently reads revision ${review.publishedRevision}.` : 'Nothing is published for this lesson yet.';
+  const marked = (m) => {
+    const segment = getSegment(m.segmentId);
+    return `<li class="marker-item">
+      <div class="marker-head"><button class="source-button" type="button" data-action="source" data-segment="${esc(m.segmentId)}">Play at ${formatTime(m.startSec)}<span class="sr-only"> to check this passage</span></button><span class="marker-tag">${m.source === 'editor' ? 'Flagged by an editor' : 'Flagged automatically'}</span></div>
+      <p class="marker-quote">${esc(segment?.text || '')}</p>
+      <p class="marker-reason">${esc(MARKER_REASONS[m.reason] || MARKER_REASONS.manual)}</p>
+      <label class="marker-field"><span class="field-label">Note for readers (optional)</span><textarea class="input" rows="2" maxlength="280" data-marker-note="${esc(m.id)}" placeholder="For example: the value is on the board photo">${esc(m.note || '')}</textarea></label>
+      <button class="button button-quiet button-small" type="button" data-action="marker-remove" data-marker-id="${esc(m.id)}">This passage is clear, remove marker<span class="sr-only"> at ${formatTime(m.startSec)}</span></button>
+    </li>`;
+  };
+  const shown = segments.slice(0, state.reviewShown);
+  const transcript = shown.map((segment) => {
+    const marker = byId.get(segment.id);
+    return `<li class="review-segment ${marker ? 'has-marker' : ''}"><button class="review-time" type="button" data-action="source" data-segment="${esc(segment.id)}" aria-label="Play from ${formatTime(segment.startSec)}">${formatTime(segment.startSec)}</button><span class="review-text">${esc(segment.text)}</span>${marker ? '<span class="marker-tag">Unclear</span>' : `<button class="inline-link" type="button" data-action="marker-add" data-segment="${esc(segment.id)}">Mark as unclear<span class="sr-only"> at ${formatTime(segment.startSec)}</span></button>`}</li>`;
+  }).join('');
+  const more = segments.length > shown.length ? `<button class="button button-quiet button-small" type="button" data-action="review-more">Show ${Math.min(120, segments.length - shown.length)} more of ${segments.length - shown.length} remaining lines</button>` : '';
+  const notes = review.notes.sections.map((note) => {
+    const sources = (note.sourceSegmentIds || []).map((id) => { const seg = getSegment(id); return seg ? `<button class="source-button" type="button" data-action="source" data-segment="${esc(id)}">Listen at ${formatTime(seg.startSec)}<span class="sr-only"> to the source for ${esc(note.heading)}</span></button>` : ''; }).join('');
+    const unclearSources = (note.sourceSegmentIds || []).filter((id) => byId.has(id)).length;
+    return `<article class="review-note"><h3>${esc(note.heading)}</h3><p>${esc(note.body)}</p>${Array.isArray(note.steps) && note.steps.length ? `<ol>${note.steps.map((step) => `<li>${esc(step)}</li>`).join('')}</ol>` : ''}${unclearSources ? `<p class="marker-reason">${unclearSources} of its sources ${unclearSources === 1 ? 'is' : 'are'} marked unclear.</p>` : ''}<div class="timeline-note-sources">${sources}</div></article>`;
+  }).join('');
+  const unsupported = (review.notes.unsupportedClaims || []).length ? `<div class="warning-line">Some claims could not be supported by the recording and were left out: ${review.notes.unsupportedClaims.map(esc).join('; ')}</div>` : '';
+  const count = markers.length;
+  const publishLabel = count ? `Publish anyway with ${count} unclear ${count === 1 ? 'passage' : 'passages'}` : 'Publish notes';
+  const decisionText = count
+    ? `${count} ${count === 1 ? 'passage is' : 'passages are'} still marked as unclear. Publishing anyway shows the notes to the whole class, with those passages labelled "Unclear audio" so readers know to check the recording. You can also remove markers above once you have listened.`
+    : 'No passages are marked as unclear. Publishing shows these notes to the whole class and replaces the earlier version.';
+  return `${renderWorkspaceHeader('Review before publishing', `${esc(state.lecture.title)}. Nothing here is visible to the class until you publish.`, `<span class="status-label warn">Draft</span>`)}
+    <p class="microcopy review-published">${esc(published)}</p>
+    <dl class="review-stats">
+      <div><dt>Unclear passages</dt><dd>${count}</dd></div>
+      <div><dt>Note sections</dt><dd>${review.notes.sections.length}</dd></div>
+      <div><dt>Practice questions</dt><dd>${review.questions.length}</dd></div>
+      <div><dt>Source recording</dt><dd class="review-stat-text">${esc(recording?.fileName || 'Selected recording')}</dd></div>
+    </dl>
+    <p class="microcopy" id="review-status" role="status" aria-live="polite"></p>
+    <section class="review-block" aria-labelledby="review-markers-heading">
+      <div class="section-title"><div><h2 id="review-markers-heading" tabindex="-1">Unclear passages (${count})</h2><p>Play each passage and decide. A marker tells readers the audio was hard to hear. It never changes the transcript.</p></div></div>
+      ${count ? `<ul class="marker-list">${markers.map(marked).join('')}</ul>` : '<p class="microcopy">No passages were marked. You can mark any line from the transcript below.</p>'}
+    </section>
+    <section class="review-block" aria-labelledby="review-notes-heading">
+      <div class="section-title"><div><h2 id="review-notes-heading">Draft notes (${review.notes.sections.length})</h2><p>Each note points at lines in the transcript. Use the Listen buttons to check them.</p></div></div>
+      ${notes}${unsupported}
+    </section>
+    <section class="review-block" aria-labelledby="review-questions-heading">
+      <div class="section-title"><div><h2 id="review-questions-heading">Practice questions (${review.questions.length})</h2></div></div>
+      <ol class="review-questions">${review.questions.map((q) => `<li>${esc(q.prompt)}</li>`).join('')}</ol>
+    </section>
+    <section class="review-block" aria-labelledby="review-transcript-heading">
+      <div class="section-title"><div><h2 id="review-transcript-heading">Transcript (${segments.length} lines)</h2><p>Mark any line that sounds unclear.</p></div></div>
+      <ul class="review-transcript">${transcript}</ul>${more}
+    </section>
+    <section class="review-decision" aria-labelledby="review-decision-heading">
+      <h2 id="review-decision-heading">Decide</h2>
+      <p id="review-decision-text">${esc(decisionText)}</p>
+      <div class="record-row">
+        <button class="button button-gold" type="button" data-action="review-publish" aria-describedby="review-decision-text">${esc(publishLabel)}</button>
+        <button class="button button-quiet" type="button" id="review-discard" data-action="review-discard">${state.confirmDiscard ? 'Confirm: discard this draft' : 'Discard this draft'}</button>
+      </div>
+      <p class="microcopy">${state.confirmDiscard ? 'Discarding removes only this draft. The notes the class can read stay as they are.' : 'Discarding removes only this draft. The notes the class can read stay as they are.'}</p>
+    </section>`;
+}
 function supportedMime() {
   if (!window.MediaRecorder?.isTypeSupported) return '';
   return ['audio/mp4','audio/webm;codecs=opus','audio/webm','audio/ogg;codecs=opus','audio/ogg'].find((mime) => MediaRecorder.isTypeSupported(mime)) || '';
@@ -489,9 +661,9 @@ function renderCapture() {
         <div>
           <span class="field-label">Processing</span>
           ${canPublish()
-            ? `<div class="record-row"><button class="button button-gold button-small" data-action="process" ${recordings.length === 0 || busy || !canContribute ? 'disabled' : ''}>${state.lecture.revision > 0 ? 'Process again' : 'Process lesson'}</button><button class="button button-quiet button-small" data-action="view" data-view="settings">Connection details</button></div>
-          <p class="microcopy" style="margin-top:9px">Lectio compares the recordings and transcribes one selected file. The comparison is a guide, not a guarantee. Listen and choose another file when it sounds clearer.</p>`
-            : `<div class="role-note" role="note"><strong>Editors publish the notes.</strong><p>You can record, upload and study here. When the recordings are ready, an editor or the owner of this class processes them and publishes the shared notes.</p></div>`}
+            ? `<div class="record-row"><button class="button button-gold button-small" data-action="process" ${recordings.length === 0 || busy || !canContribute ? 'disabled' : ''}>${state.lecture.revision > 0 ? 'Prepare a new version for review' : 'Prepare notes for review'}</button><button class="button button-quiet button-small" data-action="view" data-view="settings">Connection details</button></div>
+          <p class="microcopy" style="margin-top:9px">Lectio compares the recordings and transcribes one selected file. The comparison is a guide, not a guarantee. Listen and choose another file when it sounds clearer. Nothing reaches the class until you review and publish it.</p>${state.lecture.review?.available ? `<div class="role-note" role="note"><strong>A draft is waiting for your review.</strong><p>${state.lecture.review.markerCount} unclear ${state.lecture.review.markerCount === 1 ? 'passage' : 'passages'}. The class still sees the last published notes.</p><button class="button button-gold button-small" data-action="view" data-view="review">Open the review</button></div>` : ''}`
+            : `<div class="role-note" role="note"><strong>Editors publish the notes.</strong><p>You can record, upload and study here. When the recordings are ready, an editor or the owner of this class processes them, reviews the result and publishes the shared notes.${state.lecture.reviewPending ? ' An editor is reviewing a new version now.' : ''}</p></div>`}
         </div>
       </div>
       <aside>
@@ -501,6 +673,9 @@ function renderCapture() {
         ${photos.length ? `<div style="margin-top:30px"><span class="field-label">Board photos (${photos.length})</span>${photos.map((photo) => `<p class="microcopy">${esc(photo.fileName)}. ${formatTime(photo.timestampSec)}. ${esc(photo.caption || 'No caption')}</p>`).join('')}</div>` : ''}
       </aside>
     </div>`;
+}
+function markerFor(segmentId) {
+  return (state.lecture?.markers || []).find((marker) => marker.segmentId === segmentId) || null;
 }
 function renderEvidenceTimeline() {
   const segments = state.lecture.transcript?.segments || [];
@@ -531,10 +706,13 @@ function renderEvidenceTimeline() {
 
   const ordered = [...moments.values()].sort((a,b) => a.at - b.at);
   const timeline = ordered.map((moment) => {
-    const segmentHtml = moment.segments.map((segment) => `
-      <button class="timeline-transcript ${state.activeSegmentId === segment.id ? 'active' : ''}" id="timeline-segment-${esc(segment.id)}" type="button" data-action="source" data-segment="${esc(segment.id)}" >
-        <span class="sr-only">Play lecture from ${formatTime(segment.startSec)}. </span><span class="timeline-transcript-copy">${esc(segment.text)}</span>
-      </button>`).join('');
+    const segmentHtml = moment.segments.map((segment) => {
+      const marker = markerFor(segment.id);
+      return `
+      <button class="timeline-transcript ${state.activeSegmentId === segment.id ? 'active' : ''} ${marker ? 'has-marker' : ''}" id="timeline-segment-${esc(segment.id)}" type="button" data-action="source" data-segment="${esc(segment.id)}" >
+        <span class="sr-only">Play lecture from ${formatTime(segment.startSec)}. </span>${marker ? `<span class="marker-tag">Unclear audio</span>` : ''}<span class="timeline-transcript-copy">${esc(segment.text)}</span>${marker?.note ? `<span class="marker-note">Editor note: ${esc(marker.note)}</span>` : ''}
+      </button>`;
+    }).join('');
 
     const noteHtml = moment.notes.map((note) => {
       const sourceIds = Array.isArray(note.sourceSegmentIds) ? note.sourceSegmentIds : [];
@@ -575,8 +753,15 @@ function renderNotes() {
       ? `<div class="warning-line" role="status">The latest processing attempt did not finish. The previous published revision remains available.</div>`
       : '';
 
-  return `${renderWorkspaceHeader(esc(state.lecture.title), `${revision}.`, status)}
-    ${processingNotice}
+  const markerCount = (state.lecture.markers || []).length;
+  const markerNotice = markerCount
+    ? `<div class="warning-line" role="status"><strong>${markerCount} ${markerCount === 1 ? 'passage is' : 'passages are'} marked as unclear.</strong> The audio was hard to hear there. Listen to the recording before you rely on those lines.</div>`
+    : '';
+  const pendingNotice = state.lecture.reviewPending && !canPublish()
+    ? `<div class="warning-line" role="status">An editor is reviewing a newer version. You are reading the last published notes.</div>`
+    : '';
+  return `${renderWorkspaceHeader(esc(state.lecture.title), `${revision}${state.lecture.publishedBy ? `, by ${esc(state.lecture.publishedBy)}` : ''}.`, status)}
+    ${processingNotice}${pendingNotice}${markerNotice}
     ${renderEvidenceTimeline()}
     ${(state.lecture.notes?.unsupportedClaims || []).length ? `<div class="warning-line" style="margin-top:22px">Some claims could not be supported by the source: ${state.lecture.notes.unsupportedClaims.map(esc).join('; ')}</div>` : ''}`;
 }
@@ -1087,7 +1272,7 @@ async function processLecture(reprocess = false) {
   const recordingId = state.selectedRecordingId || undefined;
   state.lecture.error = null;
   try {
-    const body = recordingId ? JSON.stringify({ recordingId }) : JSON.stringify({});
+    const body = JSON.stringify(recordingId ? { recordingId, review:true } : { review:true });
     const result = await apiRequest(`/v1/lectures/${encodeURIComponent(state.lecture.id)}/${reprocess ? 'reprocess' : 'process'}`, { method:'POST', headers:{'Content-Type':'application/json'}, body });
     state.lecture.job = result.job;
     state.lecture.status = 'processing';
@@ -1134,12 +1319,22 @@ async function pollJob() {
   }
   const fresh = await apiRequest(`/v1/lectures/${encodeURIComponent(id)}`);
   state.lecture = fresh.lecture;
-  if (state.lecture.job?.status === 'failed') toast(state.lecture.job.error?.message || 'Processing failed.');
-  else toast(`Revision ${state.lecture.revision} is now published.`);
+  if (state.lecture.job?.status === 'failed') {
+    toast(state.lecture.job.error?.message || 'Processing failed. The last published notes are unchanged.');
+    render();
+    return;
+  }
+  if (state.lecture.review?.available) {
+    toast('The notes are ready for your review. Nothing is published yet.');
+    await loadReview();
+    setView('review');
+    return;
+  }
+  toast(`Revision ${state.lecture.revision} is now published.`);
   render();
 }
 function audioAssetId(variant = state.audioVariant) {
-  const cleanup = state.lecture?.cleanup || {};
+  const cleanup = (state.view === 'review' && state.review?.cleanup) || state.lecture?.cleanup || {};
   if (variant === 'cleaned') return cleanup.cleanedAudioAssetId || null;
   return cleanup.originalAudioAssetId || currentPublishedRecording()?.audioAssetId || null;
 }
@@ -1452,16 +1647,22 @@ document.addEventListener('click', async (event) => {
     else if (action === 'join-open') showModal('join');
     else if (action === 'create-open') showModal('create');
     else if (action === 'modal-close') closeModal();
-    else if (action === 'view') { setView(actionNode.dataset.view); if (state.view === 'people') await loadMembers(); }
+    else if (action === 'view') { setView(actionNode.dataset.view); if (state.view === 'people') await loadMembers(); if (state.view === 'review') await loadReview(); }
     else if (action === 'lecture-create') { state.lessonSubjectId = actionNode.dataset.subjectId || ''; showModal('lecture'); }
     else if (action === 'subject-create') showModal('subject');
+    else if (action === 'marker-add') addMarker(actionNode.dataset.segment);
+    else if (action === 'marker-remove') removeMarker(actionNode.dataset.markerId);
+    else if (action === 'review-publish') await publishReview();
+    else if (action === 'review-discard') await discardReview();
+    else if (action === 'review-more') { state.reviewShown += 120; state.focusSelector = ''; render(); }
     else if (action === 'open-lecture') {
       const id = actionNode.dataset.id;
       if (isApiMode()) { const nextLecture = (await apiRequest(`/v1/lectures/${encodeURIComponent(id)}`)).lecture; if (state.lecture?.id !== nextLecture.id) releaseMediaUrls(); state.lecture = nextLecture; }
       else if (state.lecture?.id !== id) throw new Error("We couldn't find that lecture. Open a class invitation to access shared course material.");
       state.selectedRecordingId = state.lecture?.selection?.recordingId || null;
       state.answers = {};
-      setView(state.lecture?.status === 'ready' ? 'notes' : 'capture');
+      if (canPublish() && state.lecture?.review?.available && !state.lecture.revision) { await loadReview(); setView('review'); }
+      else setView(state.lecture?.status === 'ready' ? 'notes' : 'capture');
     }
     else if (action === 'copy-invite') copyInvite();
     else if (action === 'refresh-lecture') await refreshLectureStatus();
@@ -1507,6 +1708,10 @@ document.addEventListener('change', async (event) => {
     }
     try { await addPhotoFile(file); } catch (error) { toast(error.message); }
     event.target.value = '';
+  }
+  if (event.target.dataset?.markerNote) {
+    await saveMarkerNote(event.target.dataset.markerNote, event.target.value.trim());
+    return;
   }
   if (event.target.dataset?.roleFor) {
     await changeRole(event.target.dataset.roleFor, event.target.value, event.target);

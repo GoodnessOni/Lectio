@@ -77,6 +77,7 @@ def test_review_holds_the_result_and_publishes_nothing(lesson_with_recording, pr
     # Members do not see the draft, and cannot open it.
     member_view = get(client, team["member"], lesson["id"])
     assert member_view["review"] is None and member_view["notes"] is None
+    assert member_view["reviewPending"] is True and seen["reviewPending"] is True
     assert client.get(f"/v1/lectures/{lesson['id']}/review", headers=team["member"]).status_code == 403
 
 
@@ -115,7 +116,7 @@ def test_publish_needs_a_decision_when_markers_remain(lesson_with_recording, pro
     assert [m["segmentId"] for m in published["markers"]] == ["seg_002", "seg_003"]
     member_view = get(client, team["member"], lesson["id"])
     assert member_view["revision"] == 1 and len(member_view["markers"]) == 2
-    assert member_view["review"] is None
+    assert member_view["review"] is None and member_view["reviewPending"] is False
     assert client.get(f"/v1/lectures/{lesson['id']}/review", headers=team["editor"]).status_code == 404
 
 

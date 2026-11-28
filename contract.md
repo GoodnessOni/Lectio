@@ -39,7 +39,7 @@ Full-length lectures are supported. There is no per-recording duration cap by de
 
 Shared shape. The canonical full example is `lecture.fixture.json`. Use these names exactly.
 
-Top-level fields: `id`, `classId`, `subjectId`, `subjectCode`, `subjectTitle`, `courseCode` (same as `subjectCode`, kept for older clients), `viewer`, `publishedAt`, `publishedBy`, `markers`, `review`, `title`, `lectureDate`, `status`, `revision`, `createdAt`, `updatedAt`, `error`, `job`, `recordings`, `selection`, `cleanup`, `transcript`, `notes`, `photos`, `questions`, `export`.
+Top-level fields: `id`, `classId`, `subjectId`, `subjectCode`, `subjectTitle`, `courseCode` (same as `subjectCode`, kept for older clients), `viewer`, `publishedAt`, `publishedBy`, `markers`, `reviewPending`, `review`, `title`, `lectureDate`, `status`, `revision`, `createdAt`, `updatedAt`, `error`, `job`, `recordings`, `selection`, `cleanup`, `transcript`, `notes`, `photos`, `questions`, `export`.
 
 `status`: `draft` | `processing` | `ready` | `failed`.
 
@@ -252,7 +252,7 @@ Optional JSON body: `{ "recordingId": "rec_B2", "review": true }`. `review` work
 
 With `review: true` the job stops after generating notes. It stores a draft on the lesson and ends with `job.status` `succeeded` and `job.stage` `review`. The published pack (`revision`, transcript, notes, questions, selection, cleanup, markers) does not change. A lesson with no published revision stays `draft`. One with a published revision stays `ready` and keeps showing it. A newer draft replaces an older one when its job succeeds. A job that fails never touches the published pack or an earlier draft.
 
-`lecture.review` is `null` for members. For editors and the owner it is `null` or `{ "available": true, "createdAt", "baseRevision", "revision", "recordingId", "markerCount", "sectionCount", "questionCount" }`.
+`lecture.reviewPending` is `true` for everyone while a draft exists, so a member can be told that an editor is reviewing. `lecture.review` is `null` for members. For editors and the owner it is `null` or `{ "available": true, "createdAt", "baseRevision", "revision", "recordingId", "markerCount", "sectionCount", "questionCount" }`.
 
 `markers` on the lecture are the unclear-audio markers that were published with the notes. Everyone can read them. Marker: `{ "id": "mk_001", "segmentId": "seg_002", "startSec", "endSec", "reason": "low_confidence" | "no_speech" | "inaudible_text" | "manual", "source": "auto" | "editor", "note": "" }`. Automatic markers come from the transcription (confidence under 0.55, a high no-speech probability, or text that says it was inaudible). A segment with no confidence data is never marked. A marker only flags a passage. It never changes the transcript.
 

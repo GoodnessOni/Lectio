@@ -583,6 +583,7 @@ def serialize_lecture(
         "publishedAt": lecture.get("published_at"),
         "publishedBy": lecture.get("published_by"),
         "markers": loads(lecture.get("markers_json")) or [],
+        "reviewPending": draft_for(lecture) is not None,
         "review": review_summary(draft_for(lecture)) if include_review else None,
         "title": lecture["title"],
         "lectureDate": lecture["lecture_date"],
