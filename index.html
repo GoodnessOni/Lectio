@@ -6,26 +6,28 @@
   <meta name="theme-color" content="#f2efe9" />
   <meta name="description" content="Lectio helps a class create one shared lecture record, with notes and practice questions linked to their source." />
   <title>Lectio | Keep the whole lesson</title>
-  <link rel="preconnect" href="https://fonts.googleapis.com" />
-  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
-  <link href="https://fonts.googleapis.com/css2?family=Manrope:wght@400;500;600;700;800&display=swap" rel="stylesheet" />
+  <link rel="icon" href="/favicon.svg" type="image/svg+xml" />
+  <link rel="preload" href="/fonts/manrope-latin.woff2" as="font" type="font/woff2" crossorigin />
   <link rel="stylesheet" href="/src/styles.css" />
 </head>
 <body>
-  <div id="app" aria-live="polite">
+  <a class="skip-link" href="#main-content">Skip to main content</a>
+  <div id="app">
     <header class="coco-header">
-      <a class="coco-brand" href="#home" data-action="home" aria-label="Lectio home">
-        <span>LECTI</span>
+      <a class="coco-brand" href="#home" data-action="home">
+        <span class="sr-only">Lectio home</span><span aria-hidden="true">LECTI</span>
         <svg viewBox="0 0 54 46" aria-hidden="true"><ellipse cx="27" cy="23" rx="23" ry="10" transform="rotate(-27 27 23)"/><ellipse cx="27" cy="23" rx="17" ry="7" transform="rotate(-27 27 23)"/><path d="M12 24h3l2-7 3 15 3-20 3 17 3-9 3 7 3-4 3 1"/></svg>
       </a>
       <div class="coco-header-actions">
         <button class="coco-try coco-try-small" data-action="start-open">Try on web</button>
-        <button class="coco-app-button coco-app-button-small" type="button" data-action="app-status" aria-haspopup="dialog" aria-controls="modal">Download app</button>
+        <button class="coco-app-button coco-app-button-small" type="button" data-action="app-status" aria-haspopup="dialog" aria-controls="modal">Mobile app: planned</button>
       </div>
     </header>
 
-    <main id="landing-view" class="coco-home">
+    <main id="main-content" tabindex="-1">
+    <div id="landing-view" class="coco-home">
       <section class="coco-feature-band" aria-label="What you can do with Lectio">
+        <p class="sr-only">Notes, quizzes, transcripts, audio references, board photos and offline study.</p>
         <div class="coco-feature-track" aria-hidden="true">
           <span>Notes</span><span>Quizzes</span><span>Transcripts</span><span>Audio references</span><span>Board photos</span><span>Offline study</span>
           <span>Notes</span><span>Quizzes</span><span>Transcripts</span><span>Audio references</span><span>Board photos</span><span>Offline study</span>
@@ -39,24 +41,26 @@
           <p class="coco-hero-lede">Your class brings its lecture recordings together in one shared record. Read the notes, return to the source, and keep studying after class.</p>
           <div class="coco-hero-actions">
             <button class="coco-try coco-hero-web" data-action="start-open">Try on web</button>
-            <button class="coco-app-button coco-hero-app" type="button" data-action="app-status" aria-haspopup="dialog" aria-controls="modal">Download app</button>
+            <button class="coco-app-button coco-hero-app" type="button" data-action="app-status" aria-haspopup="dialog" aria-controls="modal">Mobile app: planned</button>
           </div>
-          <p class="coco-app-note">Mobile app development is underway.</p>
+          <p class="coco-app-note">A mobile app is planned. The web version works in your phone browser today.</p>
         </div>
 
-        <section class="coco-video-carousel" id="hero-video-carousel" aria-label="Lecture and study videos" hidden>
+        <section class="coco-video-carousel" id="hero-video-carousel" aria-roledescription="carousel" aria-label="Lecture and study videos">
           <div class="coco-video-frame">
-            <video id="hero-video" muted playsinline loop preload="metadata"></video>
-            <div class="coco-video-shade"></div>
+            <video id="hero-video" muted playsinline loop preload="none" poster="/videos/posters/lectio-hero.jpg" aria-hidden="true" tabindex="-1" width="720" height="960"></video>
+            <div class="coco-video-shade" aria-hidden="true"></div>
             <div class="coco-video-caption">
-              <strong id="hero-video-title">In the lecture hall</strong>
+              <strong id="hero-video-title" aria-live="off">In the lecture hall</strong>
             </div>
             <div class="coco-video-controls">
-              <button type="button" data-action="video-prev" aria-label="Previous video">‹</button>
-              <div class="coco-video-dots" id="hero-video-dots" aria-label="Choose a video"></div>
-              <button type="button" data-action="video-next" aria-label="Next video">›</button>
+              <button type="button" data-action="video-prev" aria-label="Previous video">&lsaquo;</button>
+              <button type="button" data-action="video-toggle" id="hero-video-toggle" aria-label="Pause videos" aria-pressed="false"><span aria-hidden="true">&#10074;&#10074;</span></button>
+              <button type="button" data-action="video-next" aria-label="Next video">&rsaquo;</button>
             </div>
+            <div class="coco-video-dots" id="hero-video-dots" role="group" aria-label="Choose a video"></div>
           </div>
+          <p class="sr-only">These short clips are silent and decorative. Use the pause button to stop them.</p>
         </section>
       </section>
 
@@ -87,7 +91,7 @@
 
       <section class="coco-feature-section" id="what-you-get">
         <div class="coco-feature-image">
-          <img src="/assets/students-notes.jpg" alt="A university student writing notes during a lecture." loading="lazy" />
+          <img src="/assets/students-notes.jpg" alt="A university student writing notes during a lecture." width="2048" height="1365" loading="lazy" decoding="async" />
         </div>
         <div class="coco-feature-copy">
           <p class="coco-kicker">Notes with a way back</p>
@@ -109,13 +113,13 @@
           </ul>
         </div>
         <figure class="coco-shared-image">
-          <img src="/assets/board-teaching.jpg" alt="A student works through an equation on a classroom board." loading="lazy" />
+          <img src="/assets/board-teaching.jpg" alt="A student works through an equation on a classroom board." width="2048" height="1365" loading="lazy" decoding="async" />
         </figure>
       </section>
 
       <section class="coco-campus-section">
         <figure>
-          <img src="/assets/unilag-lecture.jpg" alt="A lecture taking place in a University of Lagos auditorium." loading="lazy" />
+          <img src="/assets/unilag-lecture.jpg" alt="A lecture taking place in a University of Lagos auditorium." width="520" height="302" loading="lazy" decoding="async" />
           <figcaption>University of Lagos lecture photograph. Original Communication Unit credit retained.</figcaption>
         </figure>
         <div>
@@ -145,14 +149,16 @@
         <button class="coco-try" data-action="start-open">Try on web</button>
       </section>
 
-      <footer class="coco-footer">
-        <a class="coco-brand" href="#home" data-action="home" aria-label="Lectio home"><span>LECTI</span><svg viewBox="0 0 54 46" aria-hidden="true"><ellipse cx="27" cy="23" rx="23" ry="10" transform="rotate(-27 27 23)"/><ellipse cx="27" cy="23" rx="17" ry="7" transform="rotate(-27 27 23)"/><path d="M12 24h3l2-7 3 15 3-20 3 17 3-9 3 7 3-4 3 1"/></svg></a>
-        <p>One class record. Notes you can check.</p>
-        <button class="coco-inline-link" data-action="start-open">Try on web</button>
-      </footer>
-    </main>
+    </div>
 
-    <main id="workspace-view" class="workspace-view" hidden></main>
+    <div id="workspace-view" class="workspace-view" hidden></div>
+  </main>
+
+  <footer class="coco-footer" id="landing-footer">
+        <a class="coco-brand" href="#home" data-action="home"><span class="sr-only">Lectio home</span><span aria-hidden="true">LECTI</span><svg viewBox="0 0 54 46" aria-hidden="true"><ellipse cx="27" cy="23" rx="23" ry="10" transform="rotate(-27 27 23)"/><ellipse cx="27" cy="23" rx="17" ry="7" transform="rotate(-27 27 23)"/><path d="M12 24h3l2-7 3 15 3-20 3 17 3-9 3 7 3-4 3 1"/></svg></a>
+    <p>One class record. Notes you can check.</p>
+    <button class="coco-inline-link" data-action="start-open">Try on web</button>
+  </footer>
 
     <div class="modal-backdrop" id="modal" hidden>
       <section class="modal" role="dialog" aria-modal="true" aria-labelledby="modal-title">
