@@ -105,6 +105,17 @@ function setView(view) {
   state.view = view;
   render();
   window.scrollTo({ top: 0, behavior: matchMedia('(prefers-reduced-motion: reduce)').matches ? 'auto' : 'smooth' });
+  announceView();
+}
+// After a view change, put keyboard and screen reader focus on the new page heading.
+function announceView() {
+  const heading = state.view === 'landing' ? $('#landing-view h1') : $('#workspace-view h1');
+  document.title = state.view === 'landing'
+    ? 'Lectio | Keep the whole lesson'
+    : `${heading?.textContent?.trim() || 'Workspace'} | Lectio`;
+  if (!heading) return;
+  heading.setAttribute('tabindex', '-1');
+  heading.focus({ preventScroll: true });
 }
 function releaseMediaUrls() {
   state.audioElement?.pause();
@@ -174,6 +185,7 @@ function render() {
   const workspace = $('#workspace-view');
   landing.hidden = state.view !== 'landing';
   workspace.hidden = state.view === 'landing';
+  const footer = $('#landing-footer'); if (footer) footer.hidden = state.view !== 'landing';
   document.body.classList.toggle('workspace-active', state.view !== 'landing');
   if (state.view === 'landing') return;
 
@@ -254,12 +266,9 @@ function renderAudioDock() {
   </aside>`;
 }
 
-function renderSubnav() {
-  return '';
-}
 function renderNoLecture(title) {
   return `${renderWorkspaceHeader(title, 'Choose a lecture from this course or create one to begin.', '')}
-    <div class="empty-state no-lecture"><h3>No lecture selected.</h3><p>Choose a lecture from the course home, or create the first lecture for this class. Recording, notes and practice become available when a lecture exists.</p>${isApiMode() ? '<button class="button button-gold button-small" data-action="lecture-create">Create lecture</button>' : '<button class="button button-gold button-small" data-action="view" data-view="settings">Connection details</button>'}<button class="inline-link" data-action="view" data-view="workspace">Back to course home</button></div>`;
+    <div class="empty-state no-lecture"><h2>No lecture selected.</h2><p>Choose a lecture from the course home, or create the first lecture for this class. Recording, notes and practice become available when a lecture exists.</p>${isApiMode() ? '<button class="button button-gold button-small" data-action="lecture-create">Create lecture</button>' : '<button class="button button-gold button-small" data-action="view" data-view="settings">Connection details</button>'}<button class="inline-link" data-action="view" data-view="workspace">Back to course home</button></div>`;
 }
 function renderOverview() {
   const lectureRows = [];
@@ -305,7 +314,7 @@ function renderRecordingItem(recording) {
       ? `<audio class="recording-audio-preview" controls preload="metadata" src="${esc(previewUrl)}" aria-label="Listen to ${esc(recording.fileName)}"></audio>`
       : `<button class="recording-preview-action" type="button" data-action="recording-listen" data-recording-id="${esc(recording.id)}">Listen to original recording</button>`)
     : '<small>Original audio is not available.</small>';
-  return `<div class="recording-item"><div><strong>${esc(recording.fileName)}</strong><small>Uploaded by ${esc(recording.uploadedBy || 'Classmate')}. Duration ${formatTime(recording.durationSec)}. Size ${(recording.sizeBytes / 1024 / 1024).toFixed(1)} MB.</small>${score !== null ? `<div class="quality-meter"><i style="width:${score}%"></i></div><small>Comparison signal ${score}/100 (heuristic)${flags ? `. Listen for: ${esc(flags)}` : ''}</small>` : `<small>Waiting for audio comparison</small>`}<div class="recording-preview" data-recording-preview="${esc(recording.id)}">${preview}</div></div><div class="recording-side">${isPublished ? '<b>Selected recording</b>' : pending ? '<b>Pending selection</b>' : `<label><input type="radio" name="recording-choice" value="${esc(recording.id)}" ${state.selectedRecordingId === recording.id ? 'checked' : ''} /> Select</label>`}</div></div>`;
+  return `<div class="recording-item"><div><strong>${esc(recording.fileName)}</strong><small>Uploaded by ${esc(recording.uploadedBy || 'Classmate')}. Duration ${formatTime(recording.durationSec)}. Size ${(recording.sizeBytes / 1024 / 1024).toFixed(1)} MB.</small>${score !== null ? `<div class="quality-meter"><i style="width:${score}%"></i></div><small>Comparison signal ${score}/100 (heuristic)${flags ? `. Listen for: ${esc(flags)}` : ''}</small>` : `<small>Waiting for audio comparison</small>`}<div class="recording-preview" data-recording-preview="${esc(recording.id)}">${preview}</div></div><div class="recording-side">${isPublished ? '<b>Selected recording</b>' : pending ? '<b>Pending selection</b>' : `<label><input type="radio" name="recording-choice" value="${esc(recording.id)}" aria-label="Select ${esc(recording.fileName)}" ${state.selectedRecordingId === recording.id ? 'checked' : ''} /> <span aria-hidden="true">Select</span></label>`}</div></div>`;
 }
 
 async function loadRecordingPreview(recordingId) {
@@ -340,12 +349,11 @@ function renderCapture() {
   const currentError = state.lecture.error || state.lecture.job?.error || null;
   const errorHtml = currentError ? (currentError.code === 'backend_not_configured' ? `<div class="service-notice" role="alert"><strong>Recording cannot be processed yet.</strong><p>${esc(currentError.message)}</p><button class="inline-link" data-action="view" data-view="settings">Open connection details</button></div>` : currentError.code === 'connection_lost' ? `<div class="warning-line" role="alert"><strong>Connection interrupted.</strong><p>${esc(currentError.message)} The latest published notes have not been changed. Reconnect, then check the lecture status.</p><button class="inline-link" data-action="refresh-lecture">Check lecture status</button></div>` : `<div class="error-line" role="alert"><strong>Lectio couldn't complete that step.</strong><p>${esc(currentError.message || 'Please check the connection and try again.')}</p>${currentError.retryable ? ' <button class="inline-link" data-action="process">Try again</button>' : ''}</div>`) : '';
   return `${renderWorkspaceHeader('Record and compare', `${esc(state.lecture.title)}. ${formatDate(state.lecture.lectureDate)}`, `<span class="status-label ${statusClass(state.lecture.status)}">${esc(statusText())}</span>`)}
-    ${renderSubnav('capture')}
     ${accessNotice}
     <div class="section-title"><div><h2>Contribute to this lecture</h2><p>Up to 3 audio recordings and 20 MB per file. Maximum duration: 3 minutes.</p></div></div>
     <div class="capture-layout">
       <div class="form-stack">
-        <label class="consent-check"><input id="consent-check" type="checkbox" ${canContribute ? '' : 'disabled'} /><span>I have permission to share this recording and any clearly identifiable people or board photos with this class. <span style="color:var(--gold)">Required before sharing.</span></span></label><p class="microcopy consent-legal-note">This reminder does not replace legal clearance. Follow your institution’s recording, privacy and consent rules.</p>
+        <label class="consent-check"><input id="consent-check" type="checkbox" ${canContribute ? '' : 'disabled'} /><span>I have permission to share this recording and any clearly identifiable people or board photos with this class. <span class="required-note">Required before sharing.</span></span></label><p class="microcopy consent-legal-note">This reminder does not replace legal clearance. Follow your institution’s recording, privacy and consent rules.</p>
         <div>
           <span class="field-label">Audio recording</span>
           <div class="record-row">
@@ -373,7 +381,7 @@ function renderCapture() {
         </div>
       </div>
       <aside>
-        <div class="section-title"><div><h2>Recordings <span style="color:var(--dim)">${recordings.length}/3</span></h2><p>Listen before accepting the suggested recording.</p></div></div>
+        <div class="section-title"><div><h2>Recordings <span class="count-note">${recordings.length}/3</span></h2><p>Listen before accepting the suggested recording.</p></div></div>
         <div class="recording-list">${recordings.map(renderRecordingItem).join('') || '<p class="microcopy">No recordings yet. Upload one to begin.</p>'}</div>
         ${state.lecture.selection ? `<div class="warning-line" style="margin-top:18px">${esc(state.lecture.selection.explanation || 'The backend selected a recording using audio heuristics. Listen and override if needed.')}</div>` : ''}
         ${photos.length ? `<div style="margin-top:30px"><span class="field-label">Board photos (${photos.length})</span>${photos.map((photo) => `<p class="microcopy">${esc(photo.fileName)}. ${formatTime(photo.timestampSec)}. ${esc(photo.caption || 'No caption')}</p>`).join('')}</div>` : ''}
@@ -404,31 +412,31 @@ function renderEvidenceTimeline() {
   }
 
   if (!moments.size && !notesWithoutSource.length) {
-    return `<div class="empty-state"><h3>The lecture timeline is not ready yet.</h3><p>After this lecture is processed, its transcript, source-linked notes and board photos will appear here in chronological order.</p></div>`;
+    return `<div class="empty-state"><h2>The lecture timeline is not ready yet.</h2><p>After this lecture is processed, its transcript, source-linked notes and board photos will appear here in chronological order.</p></div>`;
   }
 
   const ordered = [...moments.values()].sort((a,b) => a.at - b.at);
   const timeline = ordered.map((moment) => {
     const segmentHtml = moment.segments.map((segment) => `
-      <button class="timeline-transcript ${state.activeSegmentId === segment.id ? 'active' : ''}" id="timeline-segment-${esc(segment.id)}" type="button" data-action="source" data-segment="${esc(segment.id)}" aria-label="Play lecture from ${formatTime(segment.startSec)}">
-        <span class="timeline-transcript-copy">${esc(segment.text)}</span>
+      <button class="timeline-transcript ${state.activeSegmentId === segment.id ? 'active' : ''}" id="timeline-segment-${esc(segment.id)}" type="button" data-action="source" data-segment="${esc(segment.id)}" >
+        <span class="sr-only">Play lecture from ${formatTime(segment.startSec)}. </span><span class="timeline-transcript-copy">${esc(segment.text)}</span>
       </button>`).join('');
 
     const noteHtml = moment.notes.map((note) => {
       const sourceIds = Array.isArray(note.sourceSegmentIds) ? note.sourceSegmentIds : [];
       const sourceButtons = sourceIds.map((id) => {
         const source = getSegment(id);
-        return source ? `<button class="source-button" type="button" data-action="source" data-segment="${esc(id)}" aria-label="Listen to supporting source at ${formatTime(source.startSec)}">Listen at ${formatTime(source.startSec)}</button>` : '';
+        return source ? `<button class="source-button" type="button" data-action="source" data-segment="${esc(id)}" >Listen at ${formatTime(source.startSec)}<span class="sr-only"> to the supporting source for this note</span></button>` : '';
       }).join('');
       const steps = Array.isArray(note.steps) && note.steps.length ? `<ol>${note.steps.map((step) => `<li>${esc(step)}</li>`).join('')}</ol>` : '';
-      return `<section class="timeline-note"><h3>${esc(note.heading)}</h3><p>${esc(note.body)}</p>${steps}<div class="timeline-note-sources">${sourceButtons}</div></section>`;
+      return `<section class="timeline-note"><h2>${esc(note.heading)}</h2><p>${esc(note.body)}</p>${steps}<div class="timeline-note-sources">${sourceButtons}</div></section>`;
     }).join('');
 
     const photoHtml = moment.photos.map((photo) => {
       const url = state.mediaUrls.get(photo.id);
       const active = state.activePhotoId === photo.id;
       return `<figure class="timeline-photo ${active ? 'active' : ''}" id="timeline-photo-${esc(photo.id)}">
-        <button class="timeline-photo-open" type="button" data-action="photo-source" data-photo="${esc(photo.id)}" aria-label="Open board photo and play from ${formatTime(photo.timestampSec)}">
+        <button class="timeline-photo-open" type="button" data-action="photo-source" data-photo="${esc(photo.id)}"><span class="sr-only">Open board photo and play lecture from ${formatTime(photo.timestampSec)}. </span>
           ${url ? `<img src="${url}" alt="${esc(photo.caption || photo.fileName)}" loading="lazy"/>` : `<span class="timeline-photo-placeholder">Open board photo</span>`}
           <span class="timeline-photo-caption"><strong>${esc(photo.caption || photo.fileName)}</strong><small>${formatTime(photo.timestampSec)} · Board photo</small></span>
         </button>
@@ -441,7 +449,7 @@ function renderEvidenceTimeline() {
     </article>`;
   }).join('');
 
-  const unlinked = notesWithoutSource.length ? `<section class="timeline-unlinked"><h2>Additional notes</h2>${notesWithoutSource.map((note) => `<article class="timeline-note"><h3>${esc(note.heading)}</h3><p>${esc(note.body)}</p>${Array.isArray(note.steps) && note.steps.length ? `<ol>${note.steps.map((step) => `<li>${esc(step)}</li>`).join('')}</ol>` : ''}</article>`).join('')}</section>` : '';
+  const unlinked = notesWithoutSource.length ? `<section class="timeline-unlinked"><h2>Additional notes</h2>${notesWithoutSource.map((note) => `<article class="timeline-note"><h2>${esc(note.heading)}</h2><p>${esc(note.body)}</p>${Array.isArray(note.steps) && note.steps.length ? `<ol>${note.steps.map((step) => `<li>${esc(step)}</li>`).join('')}</ol>` : ''}</article>`).join('')}</section>` : '';
   return `<div class="lecture-timeline">${timeline}${unlinked}</div>`;
 }
 function renderNotes() {
@@ -461,14 +469,13 @@ function renderNotes() {
 function renderQuiz() {
   const questions = state.lecture.questions || [];
   return `${renderWorkspaceHeader('Practice what stayed with you', `${esc(state.lecture.title)}. Questions from the published revision`, '')}
-    ${renderSubnav('quiz')}
     <div class="section-title"><div><h2>Practice questions</h2><p>Choose an answer, read the explanation and return to the transcript when you want to check the source.</p></div></div>
     ${questions.length ? `<div class="quiz-list">${questions.map((q,index) => {
       const selected = state.answers[q.id];
       const answered = selected != null;
       const correct = selected === q.answerId;
-      return `<article class="quiz-question"><span class="note-kind">QUESTION ${String(index + 1).padStart(2,'0')}</span><h3>${esc(q.prompt)}</h3><div class="choice-list">${q.choices.map((choice,i) => `<button class="choice ${selected === choice.id ? 'selected' : ''} ${answered && choice.id === q.answerId ? 'correct' : ''} ${answered && selected === choice.id && !correct ? 'incorrect' : ''}" data-action="answer" data-question="${esc(q.id)}" data-choice="${esc(choice.id)}"><span class="choice-key">${String.fromCharCode(65+i)}</span><span>${esc(choice.text)}</span></button>`).join('')}</div>${answered ? `<div class="quiz-feedback"><strong class="${correct ? '' : 'wrong'}">${correct ? 'Correct.' : 'Not quite.'}</strong> ${esc(q.explanation)}<br/><button class="source-button" style="margin-top:10px" data-action="source" data-segment="${esc(q.sourceSegmentIds[0])}">Go to lecture source at ${formatTime(getSegment(q.sourceSegmentIds[0])?.startSec || 0)}</button></div>` : ''}</article>`;
-    }).join('')}</div>` : `<div class="empty-state"><h3>Practice questions are not ready yet.</h3><p>Questions will appear here after the class service has processed this lecture.</p></div>`}`;
+      return `<article class="quiz-question"><span class="note-kind">QUESTION ${String(index + 1).padStart(2,'0')}</span><h3>${esc(q.prompt)}</h3><div class="choice-list">${q.choices.map((choice,i) => `<button type="button" aria-pressed="${selected === choice.id}" class="choice ${selected === choice.id ? 'selected' : ''} ${answered && choice.id === q.answerId ? 'correct' : ''} ${answered && selected === choice.id && !correct ? 'incorrect' : ''}" data-action="answer" data-question="${esc(q.id)}" data-choice="${esc(choice.id)}"><span class="choice-key">${String.fromCharCode(65+i)}</span><span>${esc(choice.text)}</span></button>`).join('')}</div>${answered ? `<div class="quiz-feedback" role="status"><strong class="${correct ? '' : 'wrong'}">${correct ? 'Correct.' : 'Not quite.'}</strong> ${esc(q.explanation)}<br/><button class="source-button" style="margin-top:10px" data-action="source" data-segment="${esc(q.sourceSegmentIds[0])}">Go to lecture source at ${formatTime(getSegment(q.sourceSegmentIds[0])?.startSec || 0)}</button></div>` : ''}</article>`;
+    }).join('')}</div>` : `<div class="empty-state"><h2>Practice questions are not ready yet.</h2><p>Questions will appear here after the class service has processed this lecture.</p></div>`}`;
 }
 function renderOffline() {
   const canExport = Boolean(state.lecture.export?.available);
@@ -477,11 +484,11 @@ function renderOffline() {
   return `${renderWorkspaceHeader('Take the lesson with you', 'An extracted study pack can open in a desktop browser without a network connection.', '')}
     
     <div class="offline-layout">
-      <div class="offline-preview"><span class="note-kind">OFFLINE STUDY PACK</span><h3>${esc(state.lecture.title)}</h3><p>${lessonDescription}</p>
+      <div class="offline-preview"><span class="note-kind">OFFLINE STUDY PACK</span><h2>${esc(state.lecture.title)}</h2><p>${lessonDescription}</p>
         <div class="offline-list"><div><span>Notes and worked steps</span><span>Included</span></div><div><span>Transcript and source timestamps</span><span>Included</span></div><div><span>Practice questions and answer feedback</span><span>Included</span></div><div><span>Original and cleaned audio</span><span>${audioPresent ? 'Local file available' : 'Not supplied'}</span></div><div><span>Board photos</span><span>${state.extraPhotos.length ? 'Local photo available' : 'Not supplied'}</span></div></div>
         <button class="button button-gold" data-action="download-pack" ${canExport ? '' : 'disabled'}>Download study pack</button>
       </div>
-      <aside class="offline-warning"><b style="color:var(--gold);display:block;margin-bottom:8px">How to open it</b>Download the ZIP, extract it, then open <code>index.html</code> in a laptop browser. The reader embeds its manifest and does not fetch it from <code>file://</code>. The contract does not guarantee that opening an extracted ZIP directly on a phone will work in every browser.<br/><br/>You can inspect these notes, transcript and practice questions without a network connection. A class export will also include its available source audio and board photos.</aside>
+      <aside class="offline-warning"><b class="offline-warning-title">How to open it</b>Download the ZIP, extract it, then open <code>index.html</code> in a laptop browser. The reader embeds its manifest and does not fetch it from <code>file://</code>. The contract does not guarantee that opening an extracted ZIP directly on a phone will work in every browser.<br/><br/>You can inspect these notes, transcript and practice questions without a network connection. A class export will also include its available source audio and board photos.</aside>
     </div>`;
 }
 function renderSettings() {
@@ -518,7 +525,9 @@ function renderSettings() {
       ${state.classInfo ? `<section class="connection-row" aria-labelledby="connection-current-class-title"><div class="connection-copy"><h2 id="connection-current-class-title">Current class</h2><p>Leave this class on this browser. This clears its saved invitation from this device; it does not delete the shared class or recordings.</p></div><div class="connection-detail"><button class="inline-link" type="button" data-action="leave-class">Leave this class</button></div></section>` : ''}
     </div>`;
 }
+let modalOpener = null;
 function showModal(kind) {
+  if (!state.currentModal) modalOpener = document.activeElement;
   state.currentModal = kind;
   const modal = $('#modal');
   const title = $('#modal-title');
@@ -535,7 +544,7 @@ function showModal(kind) {
   } else if (kind === 'app-status') {
     title.textContent = 'Lectio mobile app';
     eyebrow.textContent = 'MOBILE APP';
-    body.innerHTML = `<div class="app-status-content"><p>The Lectio mobile app is in development. An installable Android or iOS release is not available yet.</p><p>The web version is available now, and you can use your class invitation to access your lectures.</p><button type="button" class="button button-gold" data-action="start-open">Try on web</button></div>`;
+    body.innerHTML = `<div class="app-status-content"><p>A Lectio mobile app is planned. There is no Android or iOS app to install yet.</p><p>The web version works in your phone browser today. Use your class invitation to open your lectures.</p><button type="button" class="button button-gold" data-action="start-open">Try on web</button></div>`;
   } else if (kind === 'join') {
     title.textContent = 'Join a class';
     eyebrow.textContent = 'CLASS INVITATION';
@@ -564,7 +573,22 @@ function showModal(kind) {
 function closeModal() {
   $('#modal').hidden = true;
   state.currentModal = null;
+  if (modalOpener && modalOpener.isConnected) modalOpener.focus();
+  modalOpener = null;
 }
+// Escape closes the dialog and Tab stays inside it while it is open.
+document.addEventListener('keydown', (event) => {
+  const modal = $('#modal');
+  if (!modal || modal.hidden) return;
+  if (event.key === 'Escape') { event.preventDefault(); closeModal(); return; }
+  if (event.key !== 'Tab') return;
+  const focusable = $$('button:not([disabled]), input:not([disabled]), select, textarea, a[href]', modal).filter((node) => node.offsetParent !== null);
+  if (!focusable.length) return;
+  const first = focusable[0], last = focusable[focusable.length - 1];
+  if (event.shiftKey && document.activeElement === first) { event.preventDefault(); last.focus(); }
+  else if (!event.shiftKey && document.activeElement === last) { event.preventDefault(); first.focus(); }
+  else if (!modal.contains(document.activeElement)) { event.preventDefault(); first.focus(); }
+});
 async function createClass(form) {
   const courseCode = $('#create-code')?.value.trim() || '';
   const title = $('#create-title')?.value.trim() || '';
@@ -1064,30 +1088,53 @@ const HERO_VIDEO_SOURCES = [
 let heroVideos = [];
 let heroVideoIndex = 0;
 let heroVideoTimer = null;
+let heroVideoPaused = false;
 
-async function initHeroVideoCarousel() {
+function heroMotionAllowed() {
+  return !matchMedia('(prefers-reduced-motion: reduce)').matches && !navigator.connection?.saveData;
+}
+function startHeroTimer() {
+  clearInterval(heroVideoTimer);
+  heroVideoTimer = null;
+  if (heroVideoPaused || !heroMotionAllowed() || heroVideos.length < 2) return;
+  heroVideoTimer = setInterval(() => moveHeroVideo(1), 7600);
+}
+function setHeroPaused(paused) {
+  heroVideoPaused = paused;
+  const video = $('#hero-video');
+  const toggle = $('#hero-video-toggle');
+  if (toggle) {
+    toggle.setAttribute('aria-pressed', String(paused));
+    toggle.setAttribute('aria-label', paused ? 'Play videos' : 'Pause videos');
+    const icon = $('span', toggle); if (icon) icon.innerHTML = paused ? '&#9654;' : '&#10074;&#10074;';
+  }
+  if (paused) { video?.pause(); clearInterval(heroVideoTimer); heroVideoTimer = null; }
+  else { video?.play().catch(() => {}); startHeroTimer(); }
+}
+// Hero clips are decorative and silent. They load only when the carousel is on screen,
+// and not at all when the visitor prefers reduced motion or has Data Saver on.
+function initHeroVideoCarousel() {
   const panel = $('#hero-video-carousel');
   if (!panel) return;
-  const checks = await Promise.all(HERO_VIDEO_SOURCES.map(async (clip) => {
-    try {
-      const response = await fetch(clip.file, { method:'HEAD', cache:'no-store' });
-      return response.ok ? clip : null;
-    } catch { return null; }
-  }));
-  heroVideos = checks.filter(Boolean);
-  if (!heroVideos.length) return;
-  panel.hidden = false;
+  heroVideos = [...HERO_VIDEO_SOURCES];
   const dots = $('#hero-video-dots');
-  dots.innerHTML = heroVideos.map((clip, index) => `<button type="button" data-action="video-select" data-index="${index}" aria-label="Show video ${index + 1}" aria-current="${index === 0 ? 'true' : 'false'}"></button>`).join('');
-  showHeroVideo(0);
-  if (!matchMedia('(prefers-reduced-motion: reduce)').matches) {
-    heroVideoTimer = setInterval(() => moveHeroVideo(1), 7600);
-    panel.addEventListener('mouseenter', () => clearInterval(heroVideoTimer));
-    panel.addEventListener('mouseleave', () => {
-      clearInterval(heroVideoTimer);
-      heroVideoTimer = setInterval(() => moveHeroVideo(1), 7600);
-    });
+  dots.innerHTML = heroVideos.map((clip, index) => `<button type="button" data-action="video-select" data-index="${index}" aria-label="Show video ${index + 1}: ${esc(clip.title)}" aria-current="${index === 0 ? 'true' : 'false'}"><i aria-hidden="true"></i></button>`).join('');
+  if (!heroMotionAllowed()) {
+    heroVideoPaused = true;
+    setHeroPaused(true);
+    return;
   }
+  const begin = () => { showHeroVideo(0); startHeroTimer(); };
+  if ('IntersectionObserver' in window) {
+    const observer = new IntersectionObserver((entries) => {
+      if (entries.some((entry) => entry.isIntersecting)) { observer.disconnect(); begin(); }
+    }, { rootMargin: '120px' });
+    observer.observe(panel);
+  } else begin();
+  panel.addEventListener('mouseenter', () => { clearInterval(heroVideoTimer); heroVideoTimer = null; });
+  panel.addEventListener('mouseleave', startHeroTimer);
+  panel.addEventListener('focusin', () => { clearInterval(heroVideoTimer); heroVideoTimer = null; });
+  panel.addEventListener('focusout', startHeroTimer);
 }
 function showHeroVideo(index) {
   if (!heroVideos.length) return;
@@ -1097,8 +1144,11 @@ function showHeroVideo(index) {
   if (!video) return;
   video.classList.remove('ready');
   video.pause();
-  video.src = clip.file;
   video.poster = clip.poster;
+  $('#hero-video-title').textContent = clip.title;
+  $$('#hero-video-dots button').forEach((button, i) => button.setAttribute('aria-current', i === heroVideoIndex ? 'true' : 'false'));
+  if (heroVideoPaused) return; // keep the poster; nothing downloads until the visitor presses play
+  video.src = clip.file;
   video.onloadeddata = () => video.classList.add('ready');
   video.onerror = () => {
     heroVideos.splice(heroVideoIndex, 1);
@@ -1107,16 +1157,13 @@ function showHeroVideo(index) {
   };
   video.load();
   video.play().catch(() => {});
-  $('#hero-video-title').textContent = clip.title;
-  $$('#hero-video-dots button').forEach((button, i) => button.setAttribute('aria-current', i === heroVideoIndex ? 'true' : 'false'));
 }
 function moveHeroVideo(step) {
   if (!heroVideos.length) return;
+  heroVideoPaused = false;
+  setHeroPaused(false);
   showHeroVideo(heroVideoIndex + step);
-  if (heroVideoTimer) {
-    clearInterval(heroVideoTimer);
-    if (!matchMedia('(prefers-reduced-motion: reduce)').matches) heroVideoTimer = setInterval(() => moveHeroVideo(1), 7600);
-  }
+  startHeroTimer();
 }
 
 // Main interaction delegation.
@@ -1130,6 +1177,7 @@ document.addEventListener('click', async (event) => {
     else if (action === 'app-status') showModal('app-status');
     else if (action === 'start-join') showModal('join');
     else if (action === 'start-create') showModal('create');
+    else if (action === 'video-toggle') setHeroPaused(!heroVideoPaused);
     else if (action === 'video-prev') moveHeroVideo(-1);
     else if (action === 'video-next') moveHeroVideo(1);
     else if (action === 'video-select') moveHeroVideo(Number(actionNode.dataset.index) - heroVideoIndex);
