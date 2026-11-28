@@ -127,8 +127,7 @@ class Pipeline:
         for rec in recs:
             asset = store.asset_by_id(self.db, rec["asset_id"])
             path = storage.resolve(self.media_dir, asset["rel_path"])
-            samples = audio.decode_pcm16_mono(path)
-            intrinsic = audio.measure_intrinsic(samples, rec["duration_sec"])
+            intrinsic = audio.measure_file(path, rec["duration_sec"])
             measured.append((rec["id"], intrinsic))
         qualities = audio.rank_set(measured)
         store.set_qualities(self.db, qualities)
@@ -136,9 +135,10 @@ class Pipeline:
 
     def _cleanup(self, lecture: dict, rec: dict, src: Path) -> dict:
         clean_id = new_id("ast")
-        dest_rel = storage.asset_rel_path(lecture["class_id"], clean_id, "audio/wav")
+        clean_mime = "audio/mp4" if rec["duration_sec"] > audio.CLEAN_WAV_MAX_SEC else "audio/wav"
+        dest_rel = storage.asset_rel_path(lecture["class_id"], clean_id, clean_mime)
         dest = storage.resolve(self.media_dir, dest_rel)
-        applied = audio.basic_cleanup(src, dest)
+        applied = audio.basic_cleanup(src, dest, rec["duration_sec"])
         original = {
             "applied": False,
             "method": "basic_noise_reduction",
@@ -155,7 +155,7 @@ class Pipeline:
             lecture["class_id"],
             lecture["id"],
             "cleaned",
-            "audio/wav",
+            clean_mime,
             dest_rel,
             dest.stat().st_size,
         )

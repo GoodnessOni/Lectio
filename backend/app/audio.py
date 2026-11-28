@@ -11,6 +11,8 @@ import logging
 import math
 import subprocess
 import tempfile
+import threading
+from collections.abc import Iterator
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -20,6 +22,18 @@ log = logging.getLogger("lectio.audio")
 
 SAMPLE_RATE = 16000
 FFMPEG_TIMEOUT = 30
+# Long lectures: stream the decode in blocks so memory stays flat (about 4 MB per block).
+BLOCK_SAMPLES = 1_000_000
+# Cleaned audio stays a 16 kHz mono WAV for short recordings. Longer ones use AAC in an
+# .m4a container so a full lecture does not turn into hundreds of MB on a small disk.
+CLEAN_WAV_MAX_SEC = 900
+
+
+def decode_timeout(duration_sec: float | None) -> int:
+    """Generous ffmpeg timeout that grows with the recording length."""
+    if not duration_sec or duration_sec <= 0:
+        return 120
+    return int(max(120, 60 + duration_sec * 0.5))
 # Frames for the energy proxy.
 FRAME_MS = 30
 HOP_MS = 15
@@ -65,33 +79,66 @@ def probe_duration_sec(path: Path) -> float:
     return duration
 
 
-def decode_pcm16_mono(path: Path) -> np.ndarray:
-    """Return float32 samples in [-1, 1] at 16 kHz mono."""
+def iter_pcm16_blocks(path: Path, duration_sec: float | None = None) -> Iterator[np.ndarray]:
+    """Yield int16 mono 16 kHz blocks from ffmpeg without holding the whole file in memory."""
+    timeout = decode_timeout(duration_sec)
     try:
-        result = _run(
+        proc = subprocess.Popen(
             [
-                "ffmpeg",
-                "-v",
-                "error",
-                "-i",
-                str(path),
-                "-ac",
-                "1",
-                "-ar",
-                str(SAMPLE_RATE),
-                "-f",
-                "s16le",
-                "-acodec",
-                "pcm_s16le",
-                "pipe:1",
+                "ffmpeg", "-v", "error", "-i", str(path), "-ac", "1", "-ar", str(SAMPLE_RATE),
+                "-f", "s16le", "-acodec", "pcm_s16le", "pipe:1",
             ],
-            raw_out=True,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
         )
-    except subprocess.TimeoutExpired as exc:
-        raise DecodeError("Decoding the audio file timed out.") from exc
-    if result.returncode != 0 or not result.stdout:
-        raise DecodeError("The audio file could not be decoded.")
-    samples = np.frombuffer(result.stdout, dtype=np.int16)
+    except OSError as exc:
+        raise DecodeError("The audio file could not be decoded.") from exc
+    timed_out = threading.Event()
+
+    def _kill() -> None:
+        timed_out.set()
+        proc.kill()
+
+    timer = threading.Timer(timeout, _kill)
+    timer.start()
+    produced = 0
+    try:
+        want = BLOCK_SAMPLES * 2
+        while True:
+            raw = proc.stdout.read(want)
+            if not raw:
+                break
+            if len(raw) % 2:
+                raw += proc.stdout.read(1)
+            produced += len(raw)
+            yield np.frombuffer(raw, dtype=np.int16)
+    finally:
+        timer.cancel()
+        if proc.stdout:
+            proc.stdout.close()
+        if proc.poll() is None:
+            proc.kill()
+        proc.wait()
+    if timed_out.is_set():
+        raise DecodeError("Decoding the audio file timed out.")
+    if proc.returncode != 0 or produced == 0:
+        raise DecodeError(
+            "The audio file contained no samples." if proc.returncode == 0 else "The audio file could not be decoded."
+        )
+
+
+def verify_decodable(path: Path, duration_sec: float | None = None) -> None:
+    """Raise DecodeError unless ffmpeg can decode real samples. Memory use stays flat."""
+    for _ in iter_pcm16_blocks(path, duration_sec):
+        pass
+
+
+def decode_pcm16_mono(path: Path) -> np.ndarray:
+    """Return float32 samples in [-1, 1] at 16 kHz mono. Loads everything: short files only."""
+    blocks = list(iter_pcm16_blocks(path))
+    if not blocks:
+        raise DecodeError("The audio file contained no samples.")
+    samples = np.concatenate(blocks)
     if samples.size == 0:
         raise DecodeError("The audio file contained no samples.")
     return samples.astype(np.float32) / 32768.0
@@ -103,12 +150,41 @@ def _frame_rms(samples: np.ndarray) -> np.ndarray:
     if samples.size < frame:
         rms = float(np.sqrt(np.mean(samples**2) + 1e-12))
         return np.array([rms], dtype=np.float32)
-    starts = range(0, samples.size - frame + 1, hop)
-    values = [
-        float(np.sqrt(np.mean(samples[s : s + frame] ** 2) + 1e-12))
-        for s in starts
-    ]
-    return np.asarray(values, dtype=np.float32)
+    windows = np.lib.stride_tricks.sliding_window_view(samples, frame)[::hop]
+    values = np.sqrt(np.mean(windows.astype(np.float32) ** 2, axis=1) + 1e-12)
+    return values.astype(np.float32)
+
+
+class _StreamStats:
+    """Accumulate frame RMS values and clipping counts block by block."""
+
+    def __init__(self) -> None:
+        self.frame = int(SAMPLE_RATE * FRAME_MS / 1000)
+        self.hop = int(SAMPLE_RATE * HOP_MS / 1000)
+        self._tail = np.zeros(0, dtype=np.float32)
+        self._rms: list[np.ndarray] = []
+        self.total = 0
+        self.clipped = 0
+
+    def feed(self, block_i16: np.ndarray) -> None:
+        samples = block_i16.astype(np.float32) / 32768.0
+        self.total += samples.size
+        self.clipped += int(np.count_nonzero(np.abs(samples) >= 0.99))
+        buf = np.concatenate([self._tail, samples]) if self._tail.size else samples
+        if buf.size < self.frame:
+            self._tail = buf
+            return
+        count = (buf.size - self.frame) // self.hop + 1
+        windows = np.lib.stride_tricks.sliding_window_view(buf, self.frame)[::self.hop][:count]
+        self._rms.append(np.sqrt(np.mean(windows**2, axis=1) + 1e-12).astype(np.float32))
+        self._tail = buf[count * self.hop:].copy()
+
+    def rms(self) -> np.ndarray:
+        if self._rms:
+            return np.concatenate(self._rms)
+        if self._tail.size:
+            return np.array([float(np.sqrt(np.mean(self._tail**2) + 1e-12))], dtype=np.float32)
+        return np.zeros(1, dtype=np.float32)
 
 
 def _db(rms: np.ndarray | float) -> np.ndarray | float:
@@ -125,13 +201,11 @@ class IntrinsicQuality:
     intrinsic_score: float
 
 
-def measure_intrinsic(samples: np.ndarray, duration_sec: float) -> IntrinsicQuality:
-    rms = _frame_rms(samples)
+def _intrinsic_from(rms: np.ndarray, clipping_ratio: float, duration_sec: float) -> IntrinsicQuality:
     frame_db = _db(rms)
     noise_level_db = float(np.percentile(frame_db, 20))
     speech_threshold = noise_level_db + 8.0
     speech_ratio = float(np.mean(frame_db >= speech_threshold))
-    clipping_ratio = float(np.mean(np.abs(samples) >= 0.99))
 
     flags: list[str] = []
     if noise_level_db > -30:
@@ -159,6 +233,22 @@ def measure_intrinsic(samples: np.ndarray, duration_sec: float) -> IntrinsicQual
         flags=flags,
         intrinsic_score=intrinsic,
     )
+
+
+def measure_intrinsic(samples: np.ndarray, duration_sec: float) -> IntrinsicQuality:
+    rms = _frame_rms(samples)
+    clipping_ratio = float(np.mean(np.abs(samples) >= 0.99))
+    return _intrinsic_from(rms, clipping_ratio, duration_sec)
+
+
+def measure_file(path: Path, duration_sec: float) -> IntrinsicQuality:
+    """Same measurements as measure_intrinsic, streamed so a long lecture needs little memory."""
+    stats = _StreamStats()
+    for block in iter_pcm16_blocks(path, duration_sec):
+        stats.feed(block)
+    if stats.total == 0:
+        raise DecodeError("The audio file contained no samples.")
+    return _intrinsic_from(stats.rms(), stats.clipped / stats.total, duration_sec)
 
 
 def rank_set(
@@ -223,12 +313,17 @@ def manual_explanation() -> str:
     )
 
 
-def basic_cleanup(src: Path, dest: Path) -> bool:
+def basic_cleanup(src: Path, dest: Path, duration_sec: float | None = None) -> bool:
     """Apply basic noise reduction. Returns True if a cleaned file was written.
 
     This is not lecturer-voice isolation. The original file is left untouched.
+    A recording longer than CLEAN_WAV_MAX_SEC is written as AAC (.m4a) instead of WAV.
     """
     dest.parent.mkdir(parents=True, exist_ok=True)
+    timeout = decode_timeout(duration_sec)
+    codec_args = (
+        ["-c:a", "aac", "-b:a", "48k"] if dest.suffix.lower() == ".m4a" else []
+    )
     # Prefer FFT denoise + a gentle high-pass. Fall back if a filter is missing.
     filters = [
         "highpass=f=80,afftdn=nr=12:nf=-25",
@@ -251,14 +346,19 @@ def basic_cleanup(src: Path, dest: Path) -> bool:
                     "1",
                     "-ar",
                     str(SAMPLE_RATE),
+                    *codec_args,
                     str(dest),
-                ]
+                ],
+                timeout=timeout,
             )
         except subprocess.TimeoutExpired:
-            continue
+            if dest.exists():
+                dest.unlink()
+            # A timeout means this machine is too slow for this file; do not burn two more attempts.
+            break
         if result.returncode == 0 and dest.is_file() and dest.stat().st_size > 0:
             return True
         if dest.exists():
             dest.unlink()
-    log.warning("basic cleanup skipped; no working ffmpeg filter")
+    log.warning("basic cleanup skipped; no working ffmpeg filter or it timed out")
     return False
