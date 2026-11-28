@@ -8,7 +8,7 @@ import threading
 from pathlib import Path
 from typing import Any, Iterable
 
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 2
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS schema_migrations (
@@ -116,6 +116,72 @@ CREATE INDEX IF NOT EXISTS idx_assets_class ON assets(class_id);
 """
 
 
+def _columns(conn: sqlite3.Connection, table: str) -> set[str]:
+    return {row["name"] for row in conn.execute(f"PRAGMA table_info({table})").fetchall()}
+
+
+def _add_column(conn: sqlite3.Connection, table: str, column: str, ddl: str) -> None:
+    if column not in _columns(conn, table):
+        conn.execute(f"ALTER TABLE {table} ADD COLUMN {column} {ddl}")
+
+
+def _migrate_v2(conn: sqlite3.Connection) -> None:
+    """Class > Subject > Lesson, and member roles.
+
+    Existing data is kept. Each existing class gets one subject built from its own course code
+    and title, and every existing lecture moves into it. The member who joined first becomes the
+    owner. Everyone else stays a member. Existing members have no personal token yet, so the
+    first person to join again with that name claims it.
+    """
+    conn.execute(
+        "CREATE TABLE IF NOT EXISTS subjects ("
+        "id TEXT PRIMARY KEY, class_id TEXT NOT NULL, code TEXT NOT NULL, title TEXT NOT NULL, "
+        "created_by TEXT, created_at TEXT NOT NULL, "
+        "FOREIGN KEY (class_id) REFERENCES classes(id) ON DELETE CASCADE)"
+    )
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_subjects_class ON subjects(class_id)")
+    _add_column(conn, "lectures", "subject_id", "TEXT")
+    _add_column(conn, "members", "role", "TEXT NOT NULL DEFAULT 'member'")
+    _add_column(conn, "members", "member_token", "TEXT")
+    _add_column(conn, "members", "claimed_at", "TEXT")
+    conn.execute(
+        "CREATE UNIQUE INDEX IF NOT EXISTS idx_members_token ON members(member_token) "
+        "WHERE member_token IS NOT NULL"
+    )
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_lectures_subject ON lectures(subject_id)")
+    from .ids import new_id, utc_now
+
+    for cls in conn.execute("SELECT id, course_code, title, created_at FROM classes").fetchall():
+        first = conn.execute(
+            "SELECT display_name FROM members WHERE class_id = ? ORDER BY created_at ASC, rowid ASC LIMIT 1",
+            (cls["id"],),
+        ).fetchone()
+        subject = conn.execute(
+            "SELECT id FROM subjects WHERE class_id = ? ORDER BY created_at ASC, rowid ASC LIMIT 1",
+            (cls["id"],),
+        ).fetchone()
+        subject_id = subject["id"] if subject else new_id("sub")
+        if subject is None:
+            conn.execute(
+                "INSERT INTO subjects(id, class_id, code, title, created_by, created_at) VALUES (?,?,?,?,?,?)",
+                (subject_id, cls["id"], cls["course_code"], cls["title"],
+                 first["display_name"] if first else None, cls["created_at"] or utc_now()),
+            )
+        conn.execute(
+            "UPDATE lectures SET subject_id = ? WHERE class_id = ? AND subject_id IS NULL",
+            (subject_id, cls["id"]),
+        )
+        if first:
+            conn.execute(
+                "UPDATE members SET role = 'owner' WHERE class_id = ? AND display_name = ? "
+                "AND NOT EXISTS (SELECT 1 FROM members WHERE class_id = ? AND role = 'owner')",
+                (cls["id"], first["display_name"], cls["id"]),
+            )
+
+
+MIGRATIONS = [(2, _migrate_v2)]
+
+
 def _connect(path: Path) -> sqlite3.Connection:
     path.parent.mkdir(parents=True, exist_ok=True)
     # isolation_level=None is autocommit. Critical sections use explicit BEGIN IMMEDIATE.
@@ -152,18 +218,36 @@ class Database:
             self._conn.close()
 
     def migrate(self) -> None:
+        """Create the base schema, then apply each numbered step above the stored version."""
+        from .ids import utc_now
+
         with self.write_lock:
             self._conn.executescript(SCHEMA)
             row = self._conn.execute(
                 "SELECT version FROM schema_migrations ORDER BY version DESC LIMIT 1"
             ).fetchone()
+            current = row["version"] if row else 0
             if row is None:
-                from .ids import utc_now
-
                 self._conn.execute(
                     "INSERT INTO schema_migrations(version, applied_at) VALUES (?, ?)",
-                    (SCHEMA_VERSION, utc_now()),
+                    (1, utc_now()),
                 )
+                current = 1
+            for version, step in MIGRATIONS:
+                if current >= version:
+                    continue
+                self._conn.execute("BEGIN IMMEDIATE")
+                try:
+                    step(self._conn)
+                    self._conn.execute(
+                        "INSERT INTO schema_migrations(version, applied_at) VALUES (?, ?)",
+                        (version, utc_now()),
+                    )
+                    self._conn.execute("COMMIT")
+                except BaseException:
+                    self._conn.execute("ROLLBACK")
+                    raise
+                current = version
 
     def execute(self, sql: str, params: Iterable[Any] = ()) -> "QueryResult":
         # Fetch immediately so no cursor is used after the connection lock is released.

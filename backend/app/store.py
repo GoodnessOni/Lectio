@@ -6,7 +6,7 @@ from typing import Any
 
 from . import storage
 from .db import Database, dumps, loads
-from .ids import new_id, new_invite_token, utc_now
+from .ids import new_id, new_invite_token, new_member_token, utc_now
 
 
 def class_by_id(db: Database, class_id: str) -> dict | None:
@@ -19,7 +19,12 @@ def class_by_token(db: Database, token: str) -> dict | None:
     return dict(row) if row else None
 
 
+ROLES = ("member", "editor", "owner")
+ROLE_RANK = {"member": 1, "editor": 2, "owner": 3}
+
+
 def create_class(db: Database, course_code: str, title: str, created_by: str) -> dict:
+    """Create a class with its first subject. The creator becomes the owner with a personal token."""
     now = utc_now()
     cls = {
         "id": new_id("cls"),
@@ -32,24 +37,125 @@ def create_class(db: Database, course_code: str, title: str, created_by: str) ->
         "INSERT INTO classes(id, course_code, title, invite_token, created_at) VALUES (?,?,?,?,?)",
         (cls["id"], course_code, title, cls["invite_token"], now),
     )
+    owner_token = new_member_token()
     db.execute(
-        "INSERT INTO members(class_id, display_name, created_at) VALUES (?,?,?)",
-        (cls["id"], created_by, now),
+        "INSERT INTO members(class_id, display_name, created_at, role, member_token, claimed_at) "
+        "VALUES (?,?,?,?,?,?)",
+        (cls["id"], created_by, now, "owner", owner_token, now),
     )
+    cls["owner_token"] = owner_token
+    cls["subject"] = create_subject(db, cls["id"], course_code, title, created_by)
     return cls
 
 
-def add_member(db: Database, class_id: str, display_name: str) -> None:
+def create_subject(db: Database, class_id: str, code: str, title: str, created_by: str | None) -> dict:
     now = utc_now()
+    subject_id = new_id("sub")
     db.execute(
-        "INSERT OR IGNORE INTO members(class_id, display_name, created_at) VALUES (?,?,?)",
-        (class_id, display_name, now),
+        "INSERT INTO subjects(id, class_id, code, title, created_by, created_at) VALUES (?,?,?,?,?,?)",
+        (subject_id, class_id, code, title, created_by, now),
     )
+    return subject_by_id(db, subject_id)  # type: ignore[return-value]
+
+
+def subject_by_id(db: Database, subject_id: str) -> dict | None:
+    row = db.execute("SELECT * FROM subjects WHERE id = ?", (subject_id,)).fetchone()
+    return dict(row) if row else None
+
+
+def subjects_for_class(db: Database, class_id: str) -> list[dict]:
+    rows = db.execute(
+        "SELECT * FROM subjects WHERE class_id = ? ORDER BY created_at ASC, rowid ASC",
+        (class_id,),
+    ).fetchall()
+    return [dict(r) for r in rows]
+
+
+def default_subject(db: Database, class_id: str) -> dict:
+    existing = subjects_for_class(db, class_id)
+    if existing:
+        return existing[0]
+    cls = class_by_id(db, class_id) or {}
+    return create_subject(db, class_id, cls.get("course_code", "Course"), cls.get("title", "Course"), None)
+
+
+def serialize_subject(subject: dict, lesson_count: int = 0) -> dict:
+    return {
+        "id": subject["id"],
+        "classId": subject["class_id"],
+        "code": subject["code"],
+        "title": subject["title"],
+        "createdAt": subject["created_at"],
+        "lessonCount": lesson_count,
+    }
+
+
+def member_by_name(db: Database, class_id: str, display_name: str) -> dict | None:
+    row = db.execute(
+        "SELECT * FROM members WHERE class_id = ? AND display_name = ?", (class_id, display_name)
+    ).fetchone()
+    return dict(row) if row else None
+
+
+def member_by_token(db: Database, token: str) -> dict | None:
+    row = db.execute("SELECT * FROM members WHERE member_token = ?", (token,)).fetchone()
+    return dict(row) if row else None
+
+
+def members_for_class(db: Database, class_id: str) -> list[dict]:
+    rows = db.execute(
+        "SELECT class_id, display_name, role, created_at, claimed_at FROM members "
+        "WHERE class_id = ? ORDER BY created_at ASC, rowid ASC",
+        (class_id,),
+    ).fetchall()
+    return [dict(r) for r in rows]
+
+
+def join_member(db: Database, class_id: str, display_name: str) -> tuple[str, dict, str | None]:
+    """Join or claim a name. Returns (outcome, member row, new token).
+
+    outcome is "created" for a new member, "claimed" when a migrated member that never had a
+    personal token takes it, or "taken" when that name already belongs to someone with a token.
+    """
+    now = utc_now()
+    existing = member_by_name(db, class_id, display_name)
+    if existing is None:
+        token = new_member_token()
+        db.execute(
+            "INSERT INTO members(class_id, display_name, created_at, role, member_token, claimed_at) "
+            "VALUES (?,?,?,?,?,?)",
+            (class_id, display_name, now, "member", token, now),
+        )
+        return "created", member_by_name(db, class_id, display_name), token  # type: ignore[return-value]
+    if not existing.get("member_token"):
+        token = new_member_token()
+        db.execute(
+            "UPDATE members SET member_token = ?, claimed_at = ? WHERE class_id = ? AND display_name = ?",
+            (token, now, class_id, display_name),
+        )
+        return "claimed", member_by_name(db, class_id, display_name), token  # type: ignore[return-value]
+    return "taken", existing, None
+
+
+def set_member_role(db: Database, class_id: str, display_name: str, role: str) -> None:
+    db.execute(
+        "UPDATE members SET role = ? WHERE class_id = ? AND display_name = ?",
+        (role, class_id, display_name),
+    )
+
+
+def serialize_member(member: dict) -> dict:
+    return {
+        "displayName": member["display_name"],
+        "role": member["role"],
+        "joinedAt": member["created_at"],
+        "claimed": bool(member.get("member_token") or member.get("claimed_at")),
+    }
 
 
 def lectures_for_class(db: Database, class_id: str) -> list[dict]:
     rows = db.execute(
-        "SELECT id, title, lecture_date, status, revision, updated_at FROM lectures "
+        "SELECT id, title, lecture_date, status, revision, updated_at, subject_id FROM lectures "
         "WHERE class_id = ? ORDER BY created_at DESC",
         (class_id,),
     ).fetchall()
@@ -61,8 +167,12 @@ def lecture_by_id(db: Database, lecture_id: str) -> dict | None:
     return dict(row) if row else None
 
 
-def create_lecture(db: Database, class_id: str, title: str, lecture_date: str) -> dict:
+def create_lecture(
+    db: Database, class_id: str, title: str, lecture_date: str, subject_id: str | None = None
+) -> dict:
     now = utc_now()
+    if subject_id is None:
+        subject_id = default_subject(db, class_id)["id"]
     lec = {
         "id": new_id("lec"),
         "class_id": class_id,
@@ -74,9 +184,9 @@ def create_lecture(db: Database, class_id: str, title: str, lecture_date: str) -
         "updated_at": now,
     }
     db.execute(
-        "INSERT INTO lectures(id, class_id, title, lecture_date, status, revision, created_at, updated_at) "
-        "VALUES (?,?,?,?,?,?,?,?)",
-        (lec["id"], class_id, title, lecture_date, "draft", 0, now, now),
+        "INSERT INTO lectures(id, class_id, title, lecture_date, status, revision, created_at, updated_at, subject_id) "
+        "VALUES (?,?,?,?,?,?,?,?,?)",
+        (lec["id"], class_id, title, lecture_date, "draft", 0, now, now, subject_id),
     )
     return lecture_by_id(db, lec["id"]) or lec
 
@@ -317,6 +427,7 @@ def delete_class(db: Database, media_dir, class_id: str) -> None:
     for row in lectures:
         delete_lecture(db, media_dir, row["id"])
     db.execute("DELETE FROM members WHERE class_id = ?", (class_id,))
+    db.execute("DELETE FROM subjects WHERE class_id = ?", (class_id,))
     db.execute("DELETE FROM classes WHERE id = ?", (class_id,))
     storage.delete_class_dir(media_dir, class_id)
 
@@ -394,6 +505,8 @@ def serialize_lecture(
     *,
     export_available: bool,
     course_code: str,
+    subject: dict | None = None,
+    viewer: dict | None = None,
 ) -> dict:
     recs = recordings_for(db, lecture["id"])
     photos = photos_for(db, lecture["id"])
@@ -415,7 +528,11 @@ def serialize_lecture(
     return {
         "id": lecture["id"],
         "classId": lecture["class_id"],
-        "courseCode": course_code,
+        "courseCode": subject["code"] if subject else course_code,
+        "subjectId": lecture.get("subject_id"),
+        "subjectCode": subject["code"] if subject else course_code,
+        "subjectTitle": subject["title"] if subject else None,
+        "viewer": viewer,
         "title": lecture["title"],
         "lectureDate": lecture["lecture_date"],
         "status": lecture["status"],

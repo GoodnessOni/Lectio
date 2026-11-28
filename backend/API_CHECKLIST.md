@@ -33,7 +33,7 @@ Worker order: rank every recording, choose auto or requested id, set pending tar
 - During the first process, `selection.recordingId` is `null` until publish. `pendingRecordingId` is set after the target is chosen. This matches "pending may appear before notes exist."
 - `GET /v1/lectures/{id}/job` returns `{ "job": null }` when no job has started.
 - A valid token for a different class yields `404`, not `401`, so we do not confirm that the id exists.
-- Demo deletion is allowed for any member who has the class invite token. There is no separate owner/admin role in this prototype.
+- Deleting a lesson needs the editor or owner role. Deleting a class needs the owner role. There are no passwords. A personal member token identifies a person in one class.
 - If a successful revision exists but `offline-reader/` files are not on disk, `export.available` is `false` and `GET .../export` returns `409` with `offline_reader_not_configured`. The backend does not invent an offline UI.
 - If there is no successful revision, export returns `409` `export_not_ready`.
 - There is no duration cap by default. If `LECTIO_MAX_DURATION_SEC` is set above 0, upload duration allows 1.0 second of container padding on top of it (`LECTIO_DURATION_TOLERANCE_SEC`).

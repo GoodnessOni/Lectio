@@ -40,6 +40,13 @@ def _int_env(name: str, default: int) -> int:
         raise RuntimeError(f"{name} must be an integer") from exc
 
 
+def _role_env(name: str, default: str) -> str:
+    value = (os.environ.get(name) or default).strip().lower()
+    if value not in {"member", "editor", "owner"}:
+        raise RuntimeError(f"{name} must be member, editor or owner")
+    return value
+
+
 def _origins(raw: str) -> tuple[str, ...]:
     items = []
     for part in raw.split(","):
@@ -69,6 +76,9 @@ class Settings:
     max_chunk_bytes: int = 8 * 1024 * 1024
     upload_session_ttl_sec: int = 24 * 3600
     transcribe_chunk_sec: int = 600
+    # Role given to a request that carries only the class invitation (no personal member token).
+    # member is the safe default. Set editor or owner only while older clients are being replaced.
+    legacy_invite_role: str = "member"
 
     @property
     def db_path(self) -> Path:
@@ -120,4 +130,5 @@ def load_settings(data_dir: Path | None = None) -> Settings:
         max_chunk_bytes=_int_env("LECTIO_MAX_CHUNK_BYTES", 8 * 1024 * 1024),
         upload_session_ttl_sec=_int_env("LECTIO_UPLOAD_SESSION_TTL_SEC", 24 * 3600),
         transcribe_chunk_sec=_int_env("LECTIO_TRANSCRIBE_CHUNK_SEC", 600),
+        legacy_invite_role=_role_env("LECTIO_LEGACY_INVITE_ROLE", "member"),
     )

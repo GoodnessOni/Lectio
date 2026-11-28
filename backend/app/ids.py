@@ -21,6 +21,10 @@ def new_invite_token() -> str:
     return f"tok_{_token(32)}"
 
 
+def new_member_token() -> str:
+    return f"mem_{_token(32)}"
+
+
 def utc_now() -> str:
     from datetime import datetime, timezone
 

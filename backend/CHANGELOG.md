@@ -1,5 +1,14 @@
 # Lectio backend changelog
 
+## 2026-11-28 (Africa/Lagos) - subjects and roles
+
+- Class > Subject > Lesson. Each class has subjects, and each lesson sits in one subject.
+- Roles: `owner`, `editor`, `member`. Only editors and the owner publish (Process, Reprocess), add subjects, delete a lesson or see the member list. Only the owner changes roles or deletes the class. Members record, upload and study.
+- Personal member tokens (`X-Member-Token`) are returned by create and join. The server uses them for the role and for `uploadedBy`.
+- Versioned database migration (schema version 2). Existing classes keep every lecture, gain one subject built from their course code and title, and the first member becomes the owner. Existing members claim their name once.
+- `LECTIO_LEGACY_INVITE_ROLE` (default `member`) sets the role of an invitation-only request.
+- New tests in `tests/test_roles.py`, including a migration test that opens a version 1 database.
+
 ## 2026-11-28 (Africa/Lagos) - full-length lectures
 
 - Removed the 3-minute cap. `LECTIO_MAX_DURATION_SEC` now defaults to `0` (no cap) and is still honoured when set.

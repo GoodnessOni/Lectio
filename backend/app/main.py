@@ -40,6 +40,7 @@ logging.basicConfig(level=logging.INFO, format="%(levelname)s %(name)s %(message
 
 DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 INVITE_HEADER = "x-invite-token"
+MEMBER_HEADER = "x-member-token"
 JSON_BODY_MAX = 64 * 1024
 
 
@@ -169,17 +170,65 @@ def _class_from_token(db: Database, token: str) -> dict:
     return cls
 
 
+def _actor(request: Request) -> dict:
+    """Who is calling. A personal member token gives a named member with a stored role.
+
+    A request with only the class invitation is treated as an unnamed caller whose role comes from
+    the LECTIO_LEGACY_INVITE_ROLE setting (member by default).
+    """
+    cached = getattr(request.state, "actor", None)
+    if cached is not None:
+        return cached
+    db = request.app.state.db
+    member_token = (request.headers.get(MEMBER_HEADER) or "").strip()
+    if member_token:
+        member = store.member_by_token(db, member_token)
+        if member is None:
+            raise AppError(401, "unauthorized", "Invalid member token.")
+        cls = store.class_by_id(db, member["class_id"])
+        if cls is None:
+            raise AppError(401, "unauthorized", "Invalid member token.")
+        actor = {"class": cls, "role": member["role"], "name": member["display_name"], "via": "member"}
+    else:
+        token = _require_token(request)
+        cls = _class_from_token(db, token)
+        actor = {
+            "class": cls,
+            "role": request.app.state.settings.legacy_invite_role,
+            "name": None,
+            "via": "invite",
+        }
+    request.state.actor = actor
+    return actor
+
+
+def _require_role(request: Request, minimum: str, action: str) -> dict:
+    actor = _actor(request)
+    if store.ROLE_RANK[actor["role"]] < store.ROLE_RANK[minimum]:
+        who = "an editor or the owner" if minimum == "editor" else "the owner"
+        raise AppError(
+            403,
+            "forbidden",
+            f"Only {who} of this class can {action}.",
+            details={"requiredRole": minimum, "yourRole": actor["role"]},
+        )
+    return actor
+
+
+def _viewer(request: Request) -> dict:
+    actor = _actor(request)
+    return {"role": actor["role"], "displayName": actor["name"]}
+
+
 def _require_class(request: Request, class_id: str) -> dict:
-    token = _require_token(request)
-    cls = _class_from_token(request.app.state.db, token)
+    cls = _actor(request)["class"]
     if cls["id"] != class_id:
         raise AppError(404, "not_found", "Class not found.")
     return cls
 
 
 def _require_lecture(request: Request, lecture_id: str) -> tuple[dict, dict]:
-    token = _require_token(request)
-    cls = _class_from_token(request.app.state.db, token)
+    cls = _actor(request)["class"]
     lecture = store.lecture_by_id(request.app.state.db, lecture_id)
     if lecture is None or lecture["class_id"] != cls["id"]:
         raise AppError(404, "not_found", "Lecture not found.")
@@ -199,11 +248,15 @@ def _export_available(settings: Settings, lecture: dict) -> bool:
 
 def _lecture_payload(request: Request, lecture: dict, course_code: str) -> dict:
     settings: Settings = request.app.state.settings
+    db = request.app.state.db
+    subject = store.subject_by_id(db, lecture["subject_id"]) if lecture.get("subject_id") else None
     return serialize_lecture(
-        request.app.state.db,
+        db,
         lecture,
         export_available=_export_available(settings, lecture),
         course_code=course_code,
+        subject=subject,
+        viewer=_viewer(request),
     )
 
 
@@ -308,7 +361,7 @@ def create_app(
         allow_origins=list(settings.cors_origins),
         allow_credentials=False,
         allow_methods=["GET", "POST", "PUT", "DELETE", "OPTIONS"],
-        allow_headers=["X-Invite-Token", "Content-Type", "Accept"],
+        allow_headers=["X-Invite-Token", "X-Member-Token", "Content-Type", "Accept"],
         max_age=600,
     )
     # Multipart wrapper bytes are allowed a 1 MB margin on top of the file cap.
@@ -327,6 +380,18 @@ def create_app(
     def health():
         return {"ok": True}
 
+    def _class_payload(cls: dict, *, include_invite: bool) -> dict:
+        return {
+            "id": cls["id"],
+            "courseCode": cls["course_code"],
+            "title": cls["title"],
+            "inviteToken": cls["invite_token"] if include_invite else None,
+            "createdAt": cls.get("created_at"),
+        }
+
+    def _can_see_invite(actor: dict) -> bool:
+        return store.ROLE_RANK[actor["role"]] >= store.ROLE_RANK["editor"]
+
     @app.post("/v1/classes", status_code=201)
     async def create_class(request: Request):
         body = await _optional_json(request)
@@ -336,13 +401,9 @@ def create_app(
         with db.immediate():
             cls = store.create_class(db, course, title, created_by)
         return {
-            "class": {
-                "id": cls["id"],
-                "courseCode": cls["course_code"],
-                "title": cls["title"],
-                "inviteToken": cls["invite_token"],
-                "createdAt": cls["created_at"],
-            }
+            "class": _class_payload(cls, include_invite=True),
+            "member": {"displayName": created_by, "role": "owner", "memberToken": cls["owner_token"]},
+            "subject": store.serialize_subject(cls["subject"]),
         }
 
     @app.post("/v1/classes/join")
@@ -354,15 +415,30 @@ def create_app(
             cls = store.class_by_token(db, token)
             if cls is None:
                 raise AppError(401, "unauthorized", "Invalid invite token.")
-            store.add_member(db, cls["id"], name)
+            outcome, member, member_token = store.join_member(db, cls["id"], name)
+            if outcome == "taken":
+                raise AppError(
+                    409,
+                    "name_taken",
+                    "That name is already used in this class on another device. Choose a different name, "
+                    "or ask the class owner for help.",
+                )
         return {
             "class": {"id": cls["id"], "courseCode": cls["course_code"], "title": cls["title"]},
-            "member": {"displayName": name},
+            "member": {
+                "displayName": name,
+                "role": member["role"],
+                "memberToken": member_token,
+                "claimedExistingName": outcome == "claimed",
+            },
         }
 
     @app.get("/v1/classes/{class_id}")
     def get_class(request: Request, class_id: str):
         cls = _require_class(request, class_id)
+        actor = _actor(request)
+        raw_lectures = store.lectures_for_class(db, cls["id"])
+        default = store.default_subject(db, cls["id"])
         lectures = [
             {
                 "id": item["id"],
@@ -371,25 +447,67 @@ def create_app(
                 "status": item["status"],
                 "revision": item["revision"],
                 "updatedAt": item["updated_at"],
+                "subjectId": item.get("subject_id") or default["id"],
             }
-            for item in store.lectures_for_class(db, cls["id"])
+            for item in raw_lectures
+        ]
+        counts: dict[str, int] = {}
+        for item in lectures:
+            counts[item["subjectId"]] = counts.get(item["subjectId"], 0) + 1
+        subjects = [
+            store.serialize_subject(row, counts.get(row["id"], 0))
+            for row in store.subjects_for_class(db, cls["id"])
         ]
         return {
-            "class": {
-                "id": cls["id"],
-                "courseCode": cls["course_code"],
-                "title": cls["title"],
-                "inviteToken": cls["invite_token"],
-            },
+            "class": _class_payload(cls, include_invite=_can_see_invite(actor)),
+            "me": {"role": actor["role"], "displayName": actor["name"]},
+            "subjects": subjects,
             "lectures": lectures,
         }
 
     @app.delete("/v1/classes/{class_id}", status_code=204)
     def delete_class(request: Request, class_id: str):
         _require_class(request, class_id)
+        _require_role(request, "owner", "delete the class")
         with db.immediate():
             store.delete_class(db, settings.media_dir, class_id)
         return Response(status_code=204)
+
+    @app.get("/v1/classes/{class_id}/members")
+    def list_members(request: Request, class_id: str):
+        _require_class(request, class_id)
+        _require_role(request, "editor", "see the member list")
+        return {"members": [store.serialize_member(m) for m in store.members_for_class(db, class_id)]}
+
+    @app.put("/v1/classes/{class_id}/members")
+    async def set_role(request: Request, class_id: str):
+        _require_class(request, class_id)
+        _require_role(request, "owner", "change roles")
+        body = await _optional_json(request)
+        name = _clean_text(body.get("displayName"), "displayName", max_len=80)
+        role = _clean_text(body.get("role"), "role", max_len=20)
+        if role not in {"member", "editor"}:
+            raise AppError(400, "invalid_request", "role must be member or editor.")
+        with db.immediate():
+            target = store.member_by_name(db, class_id, name)
+            if target is None:
+                raise AppError(404, "not_found", "Member not found.")
+            if target["role"] == "owner":
+                raise AppError(400, "invalid_request", "The owner role cannot be changed.")
+            store.set_member_role(db, class_id, name, role)
+            target = store.member_by_name(db, class_id, name)
+        return {"member": store.serialize_member(target)}
+
+    @app.post("/v1/classes/{class_id}/subjects", status_code=201)
+    async def create_subject(request: Request, class_id: str):
+        cls = _require_class(request, class_id)
+        actor = _require_role(request, "editor", "add a subject")
+        body = await _optional_json(request)
+        code = _clean_text(body.get("code"), "code", max_len=80)
+        title = _clean_text(body.get("title"), "title", max_len=200)
+        with db.immediate():
+            subject = store.create_subject(db, cls["id"], code, title, actor["name"])
+        return {"subject": store.serialize_subject(subject)}
 
     @app.post("/v1/classes/{class_id}/lectures", status_code=201)
     async def create_lecture(request: Request, class_id: str):
@@ -399,8 +517,14 @@ def create_app(
         lecture_date = _clean_text(body.get("lectureDate"), "lectureDate", max_len=32)
         if not DATE_RE.match(lecture_date):
             raise AppError(400, "invalid_request", "lectureDate must be YYYY-MM-DD.")
+        subject_id = body.get("subjectId")
+        if subject_id is not None:
+            subject_id = _clean_text(subject_id, "subjectId", max_len=80)
+            subject = store.subject_by_id(db, subject_id)
+            if subject is None or subject["class_id"] != cls["id"]:
+                raise AppError(404, "not_found", "Subject not found.")
         with db.immediate():
-            lecture = store.create_lecture(db, cls["id"], title, lecture_date)
+            lecture = store.create_lecture(db, cls["id"], title, lecture_date, subject_id)
         # Reload after commit
         lecture = store.lecture_by_id(db, lecture["id"])
         return {"lecture": _lecture_payload(request, lecture, cls["course_code"])}
@@ -413,6 +537,7 @@ def create_app(
     @app.delete("/v1/lectures/{lecture_id}", status_code=204)
     def delete_lecture(request: Request, lecture_id: str):
         _require_lecture(request, lecture_id)
+        _require_role(request, "editor", "delete a lesson")
         with db.immediate():
             store.delete_lecture(db, settings.media_dir, lecture_id)
         return Response(status_code=204)
@@ -489,7 +614,7 @@ def create_app(
         uploadedBy: str = Form(...),
     ):
         cls, lecture = _require_lecture(request, lecture_id)
-        uploaded_by = _clean_text(uploadedBy, "uploadedBy", max_len=80)
+        uploaded_by = _actor(request)["name"] or _clean_text(uploadedBy, "uploadedBy", max_len=80)
         _guard_new_recording(lecture, lecture_id)
         tmp, size, head = await _stream_to_temp(request, file, settings.max_upload_bytes, tmp_dir)
         original_name = _safe_filename(file.filename, "recording")
@@ -511,8 +636,7 @@ def create_app(
         }
 
     def _require_upload(request: Request, upload_id: str) -> tuple[dict, UploadSession]:
-        token = _require_token(request)
-        cls = _class_from_token(db, token)
+        cls = _actor(request)["class"]
         session = uploads.get(upload_id)
         if session is None or session.class_id != cls["id"]:
             raise AppError(404, "not_found", "Upload not found.")
@@ -522,7 +646,7 @@ def create_app(
     async def start_upload(request: Request, lecture_id: str):
         cls, lecture = _require_lecture(request, lecture_id)
         body = await _optional_json(request)
-        uploaded_by = _clean_text(body.get("uploadedBy"), "uploadedBy", max_len=80)
+        uploaded_by = _actor(request)["name"] or _clean_text(body.get("uploadedBy"), "uploadedBy", max_len=80)
         file_name = _safe_filename(_clean_text(body.get("fileName"), "fileName", max_len=300), "recording")
         size = body.get("sizeBytes")
         if isinstance(size, bool) or not isinstance(size, int) or size <= 0:
@@ -713,6 +837,7 @@ def create_app(
     @app.post("/v1/lectures/{lecture_id}/process", status_code=202)
     async def process_lecture(request: Request, lecture_id: str):
         _cls, lecture = _require_lecture(request, lecture_id)
+        _require_role(request, "editor", "publish notes")
         body = await _optional_json(request)
         recording_id = body.get("recordingId")
         if recording_id is not None:
@@ -723,6 +848,7 @@ def create_app(
     @app.post("/v1/lectures/{lecture_id}/reprocess", status_code=202)
     async def reprocess_lecture(request: Request, lecture_id: str):
         _cls, lecture = _require_lecture(request, lecture_id)
+        _require_role(request, "editor", "publish notes")
         body = await _optional_json(request)
         recording_id = body.get("recordingId")
         if recording_id is not None:
@@ -761,8 +887,7 @@ def create_app(
 
     @app.get("/v1/media/{asset_id}")
     def get_media(request: Request, asset_id: str):
-        token = _require_token(request)
-        cls = _class_from_token(db, token)
+        cls = _actor(request)["class"]
         asset = store.asset_by_id(db, asset_id)
         if asset is None or asset["class_id"] != cls["id"]:
             raise AppError(404, "not_found", "Asset not found.")

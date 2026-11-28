@@ -25,6 +25,9 @@ def tmp_settings(tmp_path, monkeypatch):
     monkeypatch.setenv("LECTIO_DATA_DIR", str(data_dir))
     monkeypatch.setenv("LECTIO_OFFLINE_READER_DIR", str(reader_dir))
     monkeypatch.setenv("CORS_ORIGINS", "http://localhost:5173")
+    # The older tests send only the class invitation and expect it to publish. Role tests use
+    # the strict_client fixture, which keeps the production default (member).
+    monkeypatch.setenv("LECTIO_LEGACY_INVITE_ROLE", "owner")
     settings = load_settings(data_dir=data_dir)
     # Frozen dataclass: load_settings already used env for reader dir.
     return settings
@@ -42,6 +45,17 @@ def app(tmp_settings, provider):
 
 @pytest.fixture
 def client(app):
+    with TestClient(app) as test_client:
+        yield test_client
+
+
+@pytest.fixture
+def strict_client(tmp_settings, provider):
+    """Production role defaults: an invitation alone is only a member."""
+    import dataclasses
+
+    strict = dataclasses.replace(tmp_settings, legacy_invite_role="member")
+    app = create_app(settings=strict, provider=provider, worker_mode="sync")
     with TestClient(app) as test_client:
         yield test_client
 
@@ -67,6 +81,24 @@ def create_class(client, name="Goodness") -> dict:
 
 def auth_headers(token: str) -> dict:
     return {"X-Invite-Token": token}
+
+
+def member_headers(token: str) -> dict:
+    return {"X-Member-Token": token}
+
+
+def create_class_full(client, name="Owner") -> dict:
+    """Returns the whole create response: class, member (with token) and subject."""
+    response = client.post(
+        "/v1/classes",
+        json={"courseCode": "MEE 301", "title": "Fluid Mechanics", "createdByDisplayName": name},
+    )
+    assert response.status_code == 201, response.text
+    return response.json()
+
+
+def join(client, invite: str, name: str):
+    return client.post("/v1/classes/join", json={"inviteToken": invite, "displayName": name})
 
 
 def make_lecture(client, token: str, class_id: str) -> dict:
