@@ -1,0 +1,8 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" role="img" aria-label="Lectio">
+  <rect width="64" height="64" rx="14" fill="#11110f"/>
+  <g fill="none" stroke="#e9b92f" stroke-width="3" stroke-linecap="round" stroke-linejoin="round" transform="translate(5 8) scale(1.0)">
+    <ellipse cx="27" cy="23" rx="23" ry="10" transform="rotate(-27 27 23)"/>
+    <ellipse cx="27" cy="23" rx="17" ry="7" transform="rotate(-27 27 23)"/>
+    <path d="M12 24h3l2-7 3 15 3-20 3 17 3-9 3 7 3-4 3 1"/>
+  </g>
+</svg>
