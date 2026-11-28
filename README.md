@@ -12,20 +12,22 @@ When several students record the same lecture, transcribing every copy costs tim
 
 You can run the Lectio API locally from `backend/`. It can create a class, accept an invite, store recordings and board photos, rank recordings, transcribe the chosen file once, generate notes and questions that cite real transcript segments, and package an offline export when the offline reader files are present.
 
-The student web interface is still being built, so there is no public Lectio website yet. This is not a hosted production service.
+The student website source lives in `web/`. It is a static site: serve that folder and point it at the API. This repository is not itself a hosted production service.
 
 ## Getting started
 
 To run the API on your machine, follow the setup steps in [backend/README.md](backend/README.md). You will need Python 3 and ffmpeg. Transcription and note generation also need an AI provider key in your local environment. Without a key, the server still runs, and processing jobs fail with a clear error instead of inventing notes.
+
+To work on the website, serve the `web/` folder as static files (for example `python3 -m http.server` from that folder) and configure it to use your local or deployed API address.
 
 ## Repository
 
 | Path | What it is |
 | --- | --- |
 | `backend/` | Local API, worker, tests, and technical setup |
+| `web/` | Student website source (static HTML, CSS, and JavaScript) |
 | `contract.md` | API and data contract for the current design |
 | `lecture.fixture.json` | Example lecture object for interface work |
-| `frontend/` | Planned student web app |
 | `offline-reader/` | Planned offline study viewer assets |
 
 ## Developer documentation
