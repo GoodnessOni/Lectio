@@ -1,3 +1,4 @@
+import { initPwa, pwaState, onPwaChange, promptInstall, applyUpdate, dismissUpdate, checkForUpdate } from './pwa.js';
 import { inviteUrl, shareMessage, whatsappUrl, parseInvite, qrSvg, qrPngBlob } from './share.js';
 const $ = (selector, root = document) => root.querySelector(selector);
 const $$ = (selector, root = document) => [...root.querySelectorAll(selector)];
@@ -948,6 +949,17 @@ function renderSettings() {
           <p class="connection-help">The test checks the service health endpoint and saves the address only after a successful response. The backend must allow this website's exact origin in its CORS settings.</p>
         </div>
       </section>
+      <section class="connection-row" aria-labelledby="connection-app-title">
+        <div class="connection-copy">
+          <h2 id="connection-app-title">This app</h2>
+          <p>Lectio keeps its own files on this device so it opens without a connection. It never keeps your class's lessons, recordings, photos, graphs or invitation there.</p>
+        </div>
+        <div class="connection-detail">
+          <p>${pwaState().standalone ? 'Installed on this device.' : 'Not installed.'} App version ${esc(pwaState().version || 'unknown')}.</p>
+          <div class="record-row"><button class="button button-quiet button-small" type="button" data-action="pwa-check">Check for a new version</button><button class="inline-link" type="button" data-action="app-status">How to install</button></div>
+          <p class="microcopy" id="pwa-check-status" role="status" aria-live="polite"></p>
+        </div>
+      </section>
       <section class="connection-row" aria-labelledby="connection-student-title">
         <div class="connection-copy">
           <h2 id="connection-student-title">Student access</h2>
@@ -960,6 +972,18 @@ function renderSettings() {
       </section>
       ${state.classInfo ? `<section class="connection-row" aria-labelledby="connection-current-class-title"><div class="connection-copy"><h2 id="connection-current-class-title">Current class</h2><p>Leave this class on this browser. This clears its saved invitation from this device; it does not delete the shared class or recordings.</p></div><div class="connection-detail"><button class="inline-link" type="button" data-action="leave-class">Leave this class</button></div></section>` : ''}
     </div>`;
+}
+function renderAppStatus() {
+  const pwa = pwaState();
+  const common = `<p>It is the same Lectio website, saved on your device so it opens from your home screen or your apps list, with no address to type. Lessons, recordings and photos still need a connection, and nothing about your class is stored for offline use. Study packs you download open without one. A phone store app is planned.</p>`;
+  if (pwa.standalone) return `<div class="app-status-content"><p><strong>Lectio is installed on this device.</strong> You are using it as an app.</p>${common}<p class="microcopy">App version ${esc(pwa.version || 'unknown')}.</p></div>`;
+  if (!pwa.supported) return `<div class="app-status-content"><p>This browser or address cannot install Lectio. Installing needs a secure address (https) and a browser that supports it, such as Chrome, Edge or Safari.</p>${common}<button type="button" class="button button-gold" data-action="start-open">Try on web</button></div>`;
+  const how = pwa.canPrompt
+    ? `<button type="button" class="button button-gold" data-action="pwa-install">Install Lectio <span aria-hidden="true">↓</span></button>`
+    : pwa.ios
+      ? `<p><strong>On iPhone or iPad:</strong> open Lectio in Safari, tap the Share button, then choose Add to Home Screen.</p>`
+      : `<p><strong>On Android or a computer:</strong> open your browser menu and choose Install app, or Add to Home screen. If you do not see it, this browser may not offer installing.</p>`;
+  return `<div class="app-status-content">${how}${common}<p class="microcopy">App version ${esc(pwa.version || 'loading')}.</p></div>`;
 }
 let modalOpener = null;
 function showModal(kind) {
@@ -978,9 +1002,9 @@ function showModal(kind) {
       body.innerHTML = `<div class="start-options"><button type="button" class="button button-gold" data-action="start-join">Join a class <span>↗</span></button><button type="button" class="button button-quiet" data-action="start-create">Create a class <span>＋</span></button><p class="modal-foot">Use your class invitation or create a course workspace. There is no separate account signup.</p></div>`;
     }
   } else if (kind === 'app-status') {
-    title.textContent = 'Lectio mobile app';
-    eyebrow.textContent = 'MOBILE APP';
-    body.innerHTML = `<div class="app-status-content"><p>A Lectio mobile app is planned. There is no Android or iOS app to install yet.</p><p>The web version works in your phone browser today. Use your class invitation to open your lectures.</p><button type="button" class="button button-gold" data-action="start-open">Try on web</button></div>`;
+    title.textContent = 'Install Lectio';
+    eyebrow.textContent = 'THE APP';
+    body.innerHTML = renderAppStatus();
   } else if (kind === 'join') {
     title.textContent = 'Join a class';
     eyebrow.textContent = 'CLASS INVITATION';
@@ -1167,7 +1191,7 @@ async function restoreSavedClass() {
       localStorage.removeItem(STORE.classId);
       toast('Your saved class access is no longer valid. Join again with a current invitation.');
     } else {
-      toast('Your saved class could not be reopened. Check the connection and try again.');
+      toast(navigator.onLine === false ? 'You are offline, so your class cannot open yet. Lessons need a connection. Study packs you downloaded still open without one.' : 'Your saved class could not be reopened. Check the connection and try again.');
     }
   }
 }
@@ -1662,6 +1686,16 @@ function toggleGraphSpeech(graphId) {
   if (button) { button.dataset.speaking = 'yes'; button.textContent = 'Stop reading'; }
   graphStatus(graphId, 'Reading the description aloud with the voice on this device.');
   window.speechSynthesis.speak(utterance);
+}
+async function runUpdateCheck() {
+  const status = $('#pwa-check-status');
+  const say = (message) => { if (status) status.textContent = message; };
+  say('Checking.');
+  const result = await checkForUpdate();
+  if (result.offline) say('You are offline, so Lectio cannot check for a new version.');
+  else if (!result.checked) say('Lectio could not check for a new version. Try again in a moment.');
+  else if (result.updateReady) say('A new version is ready. Use Update now at the bottom of the page.');
+  else say('You have the latest version.');
 }
 function startRecording() {
   if (!isApiMode()) return toast('Join a connected class before recording. This class is not connected.');
@@ -2264,6 +2298,10 @@ document.addEventListener('click', async (event) => {
     else if (action === 'graph-remove') await removeGraph(actionNode.dataset.graph);
     else if (action === 'graph-play') await toggleGraphSound(actionNode.dataset.graph);
     else if (action === 'graph-speak') toggleGraphSpeech(actionNode.dataset.graph);
+    else if (action === 'pwa-install') { const choice = await promptInstall(); if (choice.outcome === 'accepted') { closeModal(); toast('Lectio is being installed.'); } else showModal('app-status'); }
+    else if (action === 'pwa-update') applyUpdate();
+    else if (action === 'pwa-dismiss') dismissUpdate();
+    else if (action === 'pwa-check') await runUpdateCheck();
     else if (action === 'photo-auto') await photoAuto(actionNode.dataset.photo);
     else if (action === 'photo-remove') await removePhoto(actionNode.dataset.photo);
     else if (action === 'marker-add') addMarker(actionNode.dataset.segment);
@@ -2382,6 +2420,14 @@ if (!matchMedia('(prefers-reduced-motion: reduce)').matches) {
     });
   }, { passive:true });
 }
+initPwa({
+  isBusy: () => Boolean(state.recording || state.uploading),
+  toast,
+  announce: (message) => { const live = $('#pwa-live'); if (live) { live.textContent = ''; setTimeout(() => { live.textContent = message; }, 30); } },
+});
+onPwaChange(() => {
+  if (state.currentModal === 'app-status' && !$('#modal').hidden) $('#modal-body').innerHTML = renderAppStatus();
+});
 render();
 startVersionWatch();
 initHeroVideoCarousel();

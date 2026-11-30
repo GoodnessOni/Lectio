@@ -7,12 +7,19 @@
   <meta name="description" content="Lectio helps a class create one shared lecture record, with notes and practice questions linked to their source." />
   <title>Lectio | Keep the whole lesson</title>
   <link rel="icon" href="/favicon.svg" type="image/svg+xml" />
+  <link rel="manifest" href="/manifest.webmanifest" />
+  <link rel="apple-touch-icon" href="/icons/apple-touch-icon.png" />
+  <meta name="mobile-web-app-capable" content="yes" />
+  <meta name="apple-mobile-web-app-capable" content="yes" />
+  <meta name="apple-mobile-web-app-title" content="Lectio" />
+  <meta name="apple-mobile-web-app-status-bar-style" content="default" />
   <link rel="preload" href="/fonts/AtkinsonHyperlegibleNext-roman-latin.woff2" as="font" type="font/woff2" crossorigin />
   <link rel="stylesheet" href="/src/styles.css" />
 </head>
 <body>
   <a class="skip-link" href="#main-content">Skip to main content</a>
   <div id="app">
+    <div class="pwa-bar pwa-offline" id="offline-bar" role="region" aria-label="Connection" hidden><p id="offline-text"></p></div>
     <header class="coco-header">
       <a class="coco-brand" href="#home" data-action="home">
         <span class="sr-only">Lectio home</span><span aria-hidden="true">LECTI</span>
@@ -20,7 +27,7 @@
       </a>
       <div class="coco-header-actions">
         <button class="coco-try coco-try-small" data-action="start-open">Try on web</button>
-        <button class="coco-app-button coco-app-button-small" type="button" data-action="app-status" aria-haspopup="dialog" aria-controls="modal">Mobile app: planned</button>
+        <button class="coco-app-button coco-app-button-small" type="button" data-action="app-status" aria-haspopup="dialog" aria-controls="modal">Install the app</button>
       </div>
     </header>
 
@@ -41,9 +48,9 @@
           <p class="coco-hero-lede">Your class brings its lecture recordings together in one shared record. Read the notes, return to the source, and keep studying after class.</p>
           <div class="coco-hero-actions">
             <button class="coco-try coco-hero-web" data-action="start-open">Try on web</button>
-            <button class="coco-app-button coco-hero-app" type="button" data-action="app-status" aria-haspopup="dialog" aria-controls="modal">Mobile app: planned</button>
+            <button class="coco-app-button coco-hero-app" type="button" data-action="app-status" aria-haspopup="dialog" aria-controls="modal">Install the app</button>
           </div>
-          <p class="coco-app-note">A mobile app is planned. The web version works in your phone browser today.</p>
+          <p class="coco-app-note">Lectio installs from your browser and opens like an app. Lessons need a connection. Study packs you download work without one. Phone store apps are planned.</p>
         </div>
 
         <section class="coco-video-carousel" id="hero-video-carousel" aria-roledescription="carousel" aria-label="Lecture and study videos">
@@ -169,7 +176,13 @@
         <div id="modal-body"></div>
       </section>
     </div>
+    <div class="pwa-bar pwa-update" id="update-bar" role="region" aria-label="App update" hidden>
+      <p id="update-text"></p>
+      <button class="button button-gold button-small" type="button" id="update-now" data-action="pwa-update">Update now</button>
+      <button class="button button-quiet button-small" type="button" data-action="pwa-dismiss">Later</button>
+    </div>
     <div class="toast" id="toast" role="status" aria-live="polite"></div>
+    <div class="sr-only" id="pwa-live" role="status" aria-live="polite"></div>
     <div class="sr-only" id="version-live" role="status" aria-live="polite"></div>
   </div>
   <script src="/lectio-config.js"></script>
