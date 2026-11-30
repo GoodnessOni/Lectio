@@ -15,6 +15,8 @@ Routes and JSON field names follow `contract.md`. No silent renames.
 | DELETE | `/v1/lectures/{lectureId}` | 204 |
 | POST | `/v1/lectures/{lectureId}/recordings` | 201 multipart |
 | POST | `/v1/lectures/{lectureId}/photos` | 201 multipart |
+| PATCH | `/v1/photos/{photoId}` | 200 JSON, the person who added it or an editor |
+| DELETE | `/v1/photos/{photoId}` | 204, same people |
 | POST | `/v1/lectures/{lectureId}/process` | 202, idempotent |
 | POST | `/v1/lectures/{lectureId}/reprocess` | 202, 409 if running |
 | GET | `/v1/lectures/{lectureId}/job` | 200 |
