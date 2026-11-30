@@ -23,6 +23,13 @@ export function onPwaChange(listener) { listeners.add(listener); return () => li
 export function isStandalone() {
   return Boolean(window.matchMedia?.('(display-mode: standalone)').matches || window.navigator.standalone === true);
 }
+// True when Lectio was opened as an app: installed and launched from the home screen, apps list or
+// desktop shortcut, or opened through the manifest start address (/?source=pwa). A normal browser
+// visit to the site is not an app launch, so the introduction page stays for it.
+export function launchedAsApp(loc = window.location, standalone = isStandalone()) {
+  if (standalone) return true;
+  try { return new URLSearchParams(loc.search || '').get('source') === 'pwa'; } catch { return false; }
+}
 function isIos() {
   const ua = window.navigator.userAgent || '';
   return /iphone|ipad|ipod/i.test(ua) || (/Macintosh/.test(ua) && (window.navigator.maxTouchPoints || 0) > 1);

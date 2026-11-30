@@ -1,4 +1,4 @@
-import { initPwa, pwaState, onPwaChange, promptInstall, applyUpdate, dismissUpdate, checkForUpdate } from './pwa.js';
+import { initPwa, pwaState, onPwaChange, promptInstall, applyUpdate, dismissUpdate, checkForUpdate, launchedAsApp } from './pwa.js';
 import { inviteUrl, shareMessage, whatsappUrl, parseInvite, qrSvg, qrPngBlob } from './share.js';
 const $ = (selector, root = document) => root.querySelector(selector);
 const $$ = (selector, root = document) => [...root.querySelectorAll(selector)];
@@ -9,8 +9,12 @@ const STORE = {
   name: 'lectio.displayName',
   memberToken: 'lectio.memberToken',
 };
+const APP_LAUNCH = launchedAsApp();
+// Where "home" goes: an installed app never shows the introduction page, it shows the app's own start screen.
+const HOME_VIEW = APP_LAUNCH ? 'welcome' : 'landing';
 const state = {
-  view: 'landing',
+  view: HOME_VIEW,
+  opening: false,
   lecture: null,
   classInfo: null,
   memberName: localStorage.getItem(STORE.name) || '',
@@ -273,9 +277,10 @@ function render() {
   workspace.hidden = state.view === 'landing';
   const footer = $('#landing-footer'); if (footer) footer.hidden = state.view !== 'landing';
   document.body.classList.toggle('workspace-active', state.view !== 'landing');
+  workspace.classList.toggle('workspace-welcome', state.view === 'welcome');
   if (state.view === 'landing') return;
 
-  workspace.innerHTML = renderWorkspaceShell(renderViewContent());
+  workspace.innerHTML = state.view === 'welcome' ? renderWelcome() : renderWorkspaceShell(renderViewContent());
   state.audioElement = $('#lecture-audio');
   if (state.view === 'notes') ensurePhotoImages();
 
@@ -303,6 +308,20 @@ function render() {
     state.focusSelector = '';
     if (target) { target.setAttribute('tabindex', target.getAttribute('tabindex') ?? '-1'); target.focus({ preventScroll: true }); }
   }
+}
+function hasSavedClass() {
+  return isApiMode() && Boolean(localStorage.getItem(STORE.classId) || state.memberToken || state.token);
+}
+// The app's own start screen. It shows while a saved class is reopening, and when there is no class yet
+// it offers the two ways in. The introduction page is only for people visiting in a browser.
+function renderWelcome() {
+  const opening = state.opening;
+  const body = opening
+    ? `<p class="welcome-note" role="status">Opening your class...</p>`
+    : (isApiMode()
+      ? `<div class="welcome-actions"><button type="button" class="button button-gold" data-action="start-join">Join a class <span>↗</span></button><button type="button" class="button button-quiet" data-action="start-create">Create a class <span>＋</span></button></div><p class="welcome-note">Use your class invitation, or create a class for your student group. There is no separate account signup.</p>`
+      : `<p class="welcome-note">The shared class service is not connected at this address yet.</p><div class="welcome-actions"><button type="button" class="button button-quiet" data-action="modal-settings">Connection details</button></div>`);
+  return `<section class="workspace-main welcome-main"><div class="welcome-card"><p class="eyebrow">LECTIO</p><h1>${opening ? 'Welcome back' : 'Open your class'}</h1>${body}<button type="button" class="inline-link welcome-about" data-action="about">About Lectio</button></div></section>`;
 }
 function renderWorkspaceShell(content) {
   const nav = [
@@ -1178,6 +1197,21 @@ async function openPendingLesson() {
   if (!id || !(state.remoteLectures || []).some((item) => item.id === id)) return;
   try { await openLessonById(id); } catch { /* stay on the class home */ }
   history.replaceState(null, '', location.pathname + location.search);
+}
+// "Try on web" and every other way into the app: reopen the saved class when this device has one,
+// otherwise show the app's start screen with the choice to join or create.
+async function openApp() {
+  if (state.classInfo) { setView('workspace'); return; }
+  if (hasSavedClass()) {
+    state.opening = true;
+    setView('welcome');
+    await restoreSavedClass();
+    state.opening = false;
+    if (state.view === 'welcome') { render(); showModal('start'); }
+    return;
+  }
+  setView('welcome');
+  showModal('start');
 }
 async function restoreSavedClass() {
   if (!isApiMode() || (initialToken && !alreadyInClass) || (!state.token && !state.memberToken)) return;
@@ -2153,7 +2187,7 @@ function leaveClass() {
   localStorage.removeItem(STORE.token);
   localStorage.removeItem(STORE.memberToken);
   localStorage.removeItem(STORE.classId);
-  setView('landing');
+  setView(HOME_VIEW);
   toast('This browser has left the class. The shared class and its recordings have not been deleted.');
 }
 
@@ -2361,8 +2395,9 @@ document.addEventListener('click', async (event) => {
   if (!actionNode) return;
   const action = actionNode.dataset.action;
   try {
-    if (action === 'home') { setView('landing'); history.replaceState(null,'',location.pathname + location.search); }
-    else if (action === 'start-open') showModal('start');
+    if (action === 'home') { setView(APP_LAUNCH && state.classInfo ? 'workspace' : HOME_VIEW); history.replaceState(null,'',location.pathname + location.search); }
+    else if (action === 'about') { setView('landing'); }
+    else if (action === 'start-open') await openApp();
     else if (action === 'app-status') showModal('app-status');
     else if (action === 'start-join') showModal('join');
     else if (action === 'start-create') showModal('create');
@@ -2529,4 +2564,11 @@ onPwaChange(() => {
 render();
 startVersionWatch();
 initHeroVideoCarousel();
-if (!initialToken || alreadyInClass) restoreSavedClass();
+if (!initialToken || alreadyInClass) {
+  state.opening = APP_LAUNCH && hasSavedClass();
+  if (state.opening) render();
+  restoreSavedClass().finally(() => {
+    // A saved class that could not be reopened leaves the start screen, not the introduction page.
+    if (state.opening) { state.opening = false; if (state.view === 'welcome') render(); }
+  });
+}

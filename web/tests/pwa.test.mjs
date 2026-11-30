@@ -197,9 +197,9 @@ test('the web app manifest is complete and its icons are real', () => {
   assert.equal(manifest.name, 'Lectio');
   assert.ok(manifest.short_name && manifest.short_name.length <= 12);
   assert.equal(manifest.display, 'standalone');
-  assert.equal(manifest.start_url, '/');
+  assert.equal(manifest.start_url, '/?source=pwa');
   assert.equal(manifest.scope, '/');
-  assert.ok(!/[#?]|token/i.test(manifest.start_url), 'the start address must not carry anything private');
+  assert.ok(!/#|token|member|invite/i.test(manifest.start_url), 'the start address must not carry anything private');
   for (const key of ['background_color', 'theme_color']) assert.match(manifest[key], /^#[0-9a-f]{6}$/i);
   const png = (file) => { const b = fs.readFileSync(path.join(web, file.slice(1))); assert.equal(b.toString('latin1', 1, 4), 'PNG'); return [b.readUInt32BE(16), b.readUInt32BE(20)]; };
   const find = (size, purpose) => manifest.icons.find((icon) => icon.sizes === `${size}x${size}` && icon.purpose === purpose);
@@ -220,4 +220,41 @@ test('the page links the manifest, icons and colours', () => {
   assert.match(html, /id="update-bar"/);
   assert.match(html, /id="offline-bar"/);
   assert.equal(JSON.parse(read('manifest.webmanifest')).theme_color, html.match(/name="theme-color" content="(#[0-9a-f]{6})"/i)[1]);
+});
+
+// ---- Opening as an installed app lands in the app, not on the introduction page.
+import { launchedAsApp } from '../src/pwa.js';
+
+test('the manifest opens the app directly and keeps the same app identity', () => {
+  const manifest = JSON.parse(read('manifest.webmanifest'));
+  assert.equal(manifest.id, '/', 'the id must not change, or installed copies would be treated as a different app');
+  assert.equal(manifest.scope, '/');
+  assert.equal(manifest.display, 'standalone');
+  const start = new URL(manifest.start_url, ORIGIN);
+  assert.equal(start.origin, ORIGIN);
+  assert.ok(start.pathname.startsWith(manifest.scope), 'start_url must be inside scope');
+  assert.equal(start.searchParams.get('source'), 'pwa', 'start_url must mark the launch as an app launch');
+  assert.deepEqual(manifest.launch_handler, { client_mode: 'focus-existing' });
+  // The service worker serves the page for that address too, so it opens offline.
+  assert.equal(sw.route(req(manifest.start_url, { mode: 'navigate' }), ORIGIN), 'shell');
+});
+
+test('an app launch is told apart from a browser visit', () => {
+  assert.equal(launchedAsApp({ search: '' }, false), false, 'a normal visit keeps the introduction page');
+  assert.equal(launchedAsApp({ search: '?utm=1' }, false), false);
+  assert.equal(launchedAsApp({ search: '?source=pwa' }, false), true, 'the manifest start address is an app launch');
+  assert.equal(launchedAsApp({ search: '' }, true), true, 'display-mode standalone is an app launch, even for an old install');
+  assert.equal(launchedAsApp({ search: '?source=web' }, false), false);
+});
+
+test('the app shows its own start screen instead of the introduction page, and Try on web goes into the app', () => {
+  const app = read('src/app.js');
+  assert.match(app, /const HOME_VIEW = APP_LAUNCH \? 'welcome' : 'landing'/);
+  assert.match(app, /view: HOME_VIEW/);
+  assert.match(app, /action === 'start-open'\) await openApp\(\)/);
+  assert.match(app, /state\.view === 'welcome' \? renderWelcome\(\)/);
+  // After leaving a class or on home, an installed app never goes back to the introduction page.
+  assert.ok(!/setView\('landing'\);\s*\n\s*toast\('This browser has left the class/.test(app));
+  // The introduction page stays reachable from the start screen.
+  assert.match(app, /action === 'about'/);
 });

@@ -1941,3 +1941,12 @@ select.input { appearance: auto; }
   .section-title { flex-direction: column; align-items: flex-start; }
   .row-actions { justify-content: flex-start; }
 }
+
+/* The app's own start screen (installed app, or after "Try on web"). */
+.workspace-view.workspace-welcome { display: block; min-height: calc(100svh - 78px); }
+.welcome-main { display: flex; align-items: center; justify-content: center; min-height: calc(100svh - 78px); padding-bottom: 60px; }
+.welcome-card { width: min(520px, 100%); text-align: left; }
+.welcome-card h1 { margin: 10px 0 14px; font-size: clamp(30px, 5vw, 44px); letter-spacing: -.02em; line-height: 1.1; }
+.welcome-actions { display: flex; flex-wrap: wrap; gap: 12px; margin: 22px 0 16px; }
+.welcome-note { color: var(--muted, #5b574d); margin: 0 0 18px; line-height: 1.5; }
+.welcome-about { margin-top: 10px; }
