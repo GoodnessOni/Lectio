@@ -287,3 +287,18 @@ def test_schema_v5_keeps_existing_photos_as_typed_times(lesson):
     # An old photo with no recorded uploader can be changed by an editor, and by nobody else but "Class member".
     assert client.patch("/v1/photos/pho_old", headers=team["member"], json={"timestampSec": 1}).status_code == 403
     assert client.patch("/v1/photos/pho_old", headers=team["editor"], json={"timestampSec": 1}).status_code == 200
+
+
+def test_browsers_may_send_patch_to_the_api(lesson):
+    """A browser page on another origin sends a preflight first. Without PATCH there, editing a photo fails in the app."""
+    client, _team, _lec, _ = lesson
+    response = client.options(
+        "/v1/photos/pho_x",
+        headers={
+            "Origin": "http://localhost:5173",
+            "Access-Control-Request-Method": "PATCH",
+            "Access-Control-Request-Headers": "x-member-token,content-type",
+        },
+    )
+    assert response.status_code == 200, response.text
+    assert "PATCH" in response.headers["access-control-allow-methods"]
