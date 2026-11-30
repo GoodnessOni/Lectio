@@ -1088,6 +1088,15 @@ function renderSettings() {
           <p class="microcopy" id="pwa-check-status" role="status" aria-live="polite"></p>
         </div>
       </section>
+      <section class="connection-row" aria-labelledby="connection-legal-title">
+        <div class="connection-copy">
+          <h2 id="connection-legal-title">Privacy and terms</h2>
+          <p>What Lectio keeps, where it is kept, and the simple rules for using it.</p>
+        </div>
+        <div class="connection-detail">
+          <p><a class="legal-link" href="/privacy">Read the privacy page</a> <span aria-hidden="true">&middot;</span> <a class="legal-link" href="/terms">Read the terms of use</a></p>
+        </div>
+      </section>
       <section class="connection-row" aria-labelledby="connection-student-title">
         <div class="connection-copy">
           <h2 id="connection-student-title">Student access</h2>
@@ -1362,7 +1371,7 @@ function renderAccountPanel() {
       <p class="step-help">Lectio works without an account. Sign in with Google only if you want to:</p>
       <ul class="account-list"><li>Get your classes back on a new phone</li><li>Keep your practice answers and your place</li><li>Be a class owner or editor</li></ul>
       <div class="step-actions"><button class="button button-gold button-big" type="button" data-action="account-signin" data-intent="link" ${auth.busy ? 'disabled' : ''}>Sign in with Google</button><button class="button button-quiet button-big" type="button" data-action="account-signin" data-intent="restore" ${auth.busy ? 'disabled' : ''}>New phone? Restore my classes</button></div>
-      <p class="step-note">Joining a class never needs an account.</p>
+      <p class="step-note">Joining a class never needs an account. <a class="legal-link" href="/privacy">Privacy</a> <span aria-hidden="true">&middot;</span> <a class="legal-link" href="/terms">Terms</a></p>
       ${learnMore('Lectio asks Google who you are once, then forgets the sign-in. It keeps your email and name so you can see which account this is, and it counts how many phones you use. It never sees your Google password. Phone number sign-in is planned.')}
     </section>`;
   }

@@ -38,7 +38,7 @@ test('the page, scripts, styles and fonts it needs are all kept', () => {
   // index.html: local scripts, styles, icons, manifest and preloads. Pictures and videos are fetched live.
   for (const match of read('index.html').matchAll(/(?:src|href)="(\/[^"#]*)"/g)) {
     const item = match[1];
-    if (item.startsWith('/videos/') || item.startsWith('/assets/') || item === '/robots.txt') continue;
+    if (item.startsWith('/videos/') || item.startsWith('/assets/') || item === '/robots.txt' || item === '/privacy' || item === '/terms') continue; // pages the network serves
     need(item, 'index.html');
   }
   // Scripts import each other by relative path.

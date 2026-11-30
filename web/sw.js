@@ -41,7 +41,7 @@ const PRECACHE = [
 ];
 // PRECACHE-END
 
-const VERSION = '9a5e2fbedb1c';
+const VERSION = '07c0d8e79c8e';
 const CACHE_PREFIX = 'lectio-shell-';
 const CACHE_NAME = CACHE_PREFIX + VERSION;
 const SHELL = '/'; // the page. The file behind it is index.html.

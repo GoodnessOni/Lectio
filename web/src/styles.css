@@ -2041,3 +2041,9 @@ select.input { appearance: auto; }
 .account-signout { margin-top: 24px; padding-top: 16px; border-top: 1px solid #ece7d8; }
 .account-signout .step-note { margin-top: 8px; }
 .welcome-restore { margin-top: 14px; font-size: 16px; }
+
+/* Privacy and terms links */
+.coco-footer-links { display: flex; gap: 20px; }
+.coco-footer-links a, .legal-link { color: var(--gold-deep); font-weight: 700; text-underline-offset: 3px; }
+.coco-footer-links a { font-size: var(--fs-sm); min-height: var(--tap, 44px); display: inline-flex; align-items: center; }
+.legal-link { text-decoration: underline; }
