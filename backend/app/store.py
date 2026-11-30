@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from typing import Any
 
+from . import photos as photos_mod
 from . import storage
 from .db import Database, dumps, loads
 from .review import review_summary
@@ -240,14 +241,15 @@ def add_recording(
     duration_sec: float,
     size_bytes: int,
     asset_id: str,
+    started_at: str | None = None,
 ) -> dict:
     recs = recordings_for(db, lecture_id)
     now = utc_now()
     rec_id = new_id("rec")
     db.execute(
         "INSERT INTO recordings(id, lecture_id, uploaded_by, file_name, mime_type, duration_sec, "
-        "size_bytes, quality_json, selected, selection_reason, asset_id, created_at, sort_index) "
-        "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
+        "size_bytes, quality_json, selected, selection_reason, asset_id, created_at, sort_index, started_at) "
+        "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
         (
             rec_id,
             lecture_id,
@@ -262,6 +264,7 @@ def add_recording(
             asset_id,
             now,
             len(recs),
+            started_at,
         ),
     )
     touch_lecture(db, lecture_id)
@@ -273,19 +276,60 @@ def add_photo(
     lecture_id: str,
     file_name: str,
     mime_type: str,
-    timestamp_sec: float,
+    timestamp_sec: float | None,
     caption: str | None,
     asset_id: str,
+    *,
+    uploaded_by: str | None = None,
+    captured_at: str | None = None,
+    capture_source: str | None = None,
 ) -> dict:
+    """timestamp_sec is a time a person typed. None means the photo is placed from its capture time."""
     now = utc_now()
     pho_id = new_id("pho")
+    manual = timestamp_sec is not None
     db.execute(
-        "INSERT INTO photos(id, lecture_id, file_name, mime_type, timestamp_sec, caption, asset_id, created_at) "
-        "VALUES (?,?,?,?,?,?,?,?)",
-        (pho_id, lecture_id, file_name, mime_type, timestamp_sec, caption, asset_id, now),
+        "INSERT INTO photos(id, lecture_id, file_name, mime_type, timestamp_sec, caption, asset_id, created_at, "
+        "uploaded_by, captured_at, capture_source, placement) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
+        (
+            pho_id, lecture_id, file_name, mime_type, timestamp_sec if manual else 0.0, caption, asset_id, now,
+            uploaded_by, captured_at, capture_source, "manual" if manual else "capture",
+        ),
     )
     touch_lecture(db, lecture_id)
     return dict(db.execute("SELECT * FROM photos WHERE id = ?", (pho_id,)).fetchone())
+
+
+def photo_by_id(db: Database, photo_id: str) -> dict | None:
+    row = db.execute("SELECT * FROM photos WHERE id = ?", (photo_id,)).fetchone()
+    return dict(row) if row else None
+
+
+def update_photo(db: Database, photo_id: str, *, timestamp_sec: float | None, set_time: bool, caption: str | None, set_caption: bool) -> dict:
+    """set_time with timestamp_sec None returns the photo to automatic placement."""
+    photo = photo_by_id(db, photo_id)
+    assert photo is not None
+    if set_time:
+        if timestamp_sec is None:
+            db.execute("UPDATE photos SET placement = 'capture', timestamp_sec = 0 WHERE id = ?", (photo_id,))
+        else:
+            db.execute("UPDATE photos SET placement = 'manual', timestamp_sec = ? WHERE id = ?", (timestamp_sec, photo_id))
+    if set_caption:
+        db.execute("UPDATE photos SET caption = ? WHERE id = ?", (caption, photo_id))
+    touch_lecture(db, photo["lecture_id"])
+    return photo_by_id(db, photo_id)  # type: ignore[return-value]
+
+
+def delete_photo(db: Database, media_dir, photo_id: str) -> None:
+    photo = photo_by_id(db, photo_id)
+    if photo is None:
+        return
+    asset = asset_by_id(db, photo["asset_id"])
+    db.execute("DELETE FROM photos WHERE id = ?", (photo_id,))
+    db.execute("DELETE FROM assets WHERE id = ?", (photo["asset_id"],))
+    touch_lecture(db, photo["lecture_id"])
+    if asset:
+        storage.delete_path(media_dir, asset["rel_path"])
 
 
 def job_by_id(db: Database, job_id: str) -> dict | None:
@@ -612,6 +656,7 @@ def serialize_recording(rec: dict, published_selection: dict | None) -> dict:
         "fileName": rec["file_name"],
         "mimeType": rec["mime_type"],
         "durationSec": rec["duration_sec"],
+        "startedAt": rec.get("started_at"),
         "sizeBytes": rec["size_bytes"],
         "quality": quality,
         "selected": selected,
@@ -621,16 +666,44 @@ def serialize_recording(rec: dict, published_selection: dict | None) -> dict:
     }
 
 
-def serialize_photo(photo: dict) -> dict:
+def serialize_photo(photo: dict, placed: dict | None = None) -> dict:
+    """`placed` is the output of photos.place_photo. Without it, only the stored facts are returned."""
+    placed = placed or {
+        "placement": "manual" if photo.get("placement", "manual") == "manual" else "unplaced",
+        "timestampSec": photo["timestamp_sec"] if photo.get("placement", "manual") == "manual" else None,
+        "placedBy": None, "unplacedReason": None, "matchedSegmentId": None,
+        "relatedNoteId": None, "relatedNoteHeading": None,
+    }
     return {
         "id": photo["id"],
         "fileName": photo["file_name"],
         "mimeType": photo["mime_type"],
-        "timestampSec": photo["timestamp_sec"],
+        "timestampSec": placed["timestampSec"],
+        "placement": placed["placement"],
+        "placedBy": placed["placedBy"],
+        "unplacedReason": placed["unplacedReason"],
+        "matchedSegmentId": placed["matchedSegmentId"],
+        "relatedNoteId": placed["relatedNoteId"],
+        "relatedNoteHeading": placed["relatedNoteHeading"],
+        "capturedAt": photo.get("captured_at"),
+        "uploadedBy": photo.get("uploaded_by"),
         "caption": photo["caption"],
         "imageAssetId": photo["asset_id"],
         "imageUrl": f"/v1/media/{photo['asset_id']}",
     }
+
+
+def placed_photos(lecture: dict, recs: list[dict], photos: list[dict]) -> list[dict]:
+    """Photos with their timeline placement, in timeline order. Unplaced photos come last."""
+    published = loads(lecture.get("selection_json")) or {}
+    transcript = loads(lecture.get("transcript_json"))
+    notes = loads(lecture.get("notes_json"))
+    out = [
+        serialize_photo(p, photos_mod.place_photo(p, recs, published.get("recordingId"), transcript, notes))
+        for p in photos
+    ]
+    out.sort(key=lambda p: (p["timestampSec"] is None, p["timestampSec"] or 0.0))
+    return out
 
 
 def serialize_selection(lecture: dict) -> dict | None:
@@ -710,7 +783,7 @@ def serialize_lecture(
         "cleanup": loads(lecture.get("cleanup_json")),
         "transcript": loads(lecture.get("transcript_json")),
         "notes": loads(lecture.get("notes_json")),
-        "photos": [serialize_photo(p) for p in photos],
+        "photos": placed_photos(lecture, recs, photos),
         "questions": loads(lecture.get("questions_json")) or [],
         "export": export,
     }

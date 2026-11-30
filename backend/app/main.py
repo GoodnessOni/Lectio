@@ -18,6 +18,7 @@ from fastapi.responses import JSONResponse, Response
 from starlette.concurrency import run_in_threadpool
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
+from . import photos as photos_mod
 from . import audio, exporter, review, storage, store
 from .audio import DecodeError
 from .config import Settings, load_settings
@@ -144,6 +145,16 @@ def _safe_filename(name: str | None, fallback: str) -> str:
     if not base or base in {".", ".."}:
         return fallback
     return base[:200]
+
+
+def _clean_time(value, field: str) -> str | None:
+    """An optional ISO 8601 moment, returned as UTC with a trailing Z."""
+    if value is None or (isinstance(value, str) and value.strip() == ""):
+        return None
+    parsed = photos_mod.parse_iso(value) if isinstance(value, str) else None
+    if parsed is None:
+        raise AppError(400, "invalid_request", f"{field} must be an ISO 8601 date and time.")
+    return parsed.isoformat().replace("+00:00", "Z")
 
 
 def _finite_float(value: Any, field: str) -> float:
@@ -550,7 +561,8 @@ def create_app(
         return Response(status_code=204)
 
     def _register_recording(
-        cls: dict, lecture_id: str, tmp: Path, head: bytes, size: int, uploaded_by: str, file_name: str
+        cls: dict, lecture_id: str, tmp: Path, head: bytes, size: int, uploaded_by: str, file_name: str,
+        started_at: str | None = None,
     ) -> dict:
         """Validate a fully received audio file and attach it to the lecture.
 
@@ -595,7 +607,7 @@ def create_app(
                     raise AppError(400, "recording_limit", _recording_limit_message())
                 store.add_asset(db, asset_id, cls["id"], lecture_id, "recording", mime, rel, size)
                 rec = store.add_recording(
-                    db, lecture_id, uploaded_by, file_name, mime, round(duration, 3), size, asset_id
+                    db, lecture_id, uploaded_by, file_name, mime, round(duration, 3), size, asset_id, started_at
                 )
             return rec
         except BaseException:
@@ -619,14 +631,16 @@ def create_app(
         lecture_id: str,
         file: UploadFile = File(...),
         uploadedBy: str = Form(...),
+        startedAt: str | None = Form(None),
     ):
         cls, lecture = _require_lecture(request, lecture_id)
+        started_at = _clean_time(startedAt, "startedAt")
         uploaded_by = _actor(request)["name"] or _clean_text(uploadedBy, "uploadedBy", max_len=80)
         _guard_new_recording(lecture, lecture_id)
         tmp, size, head = await _stream_to_temp(request, file, settings.max_upload_bytes, tmp_dir)
         original_name = _safe_filename(file.filename, "recording")
         rec = await run_in_threadpool(
-            _register_recording, cls, lecture_id, tmp, head, size, uploaded_by, original_name
+            _register_recording, cls, lecture_id, tmp, head, size, uploaded_by, original_name, started_at
         )
         return {"recording": serialize_recording(rec, None)}
 
@@ -720,6 +734,7 @@ def create_app(
     @app.post("/v1/uploads/{upload_id}/complete", status_code=201)
     async def complete_upload(request: Request, upload_id: str):
         cls, session = _require_upload(request, upload_id)
+        started_at = _clean_time((await _optional_json(request)).get("startedAt"), "startedAt")
         lock = upload_locks.setdefault(upload_id, asyncio.Lock())
         async with lock:
             session = uploads.get(upload_id)
@@ -742,7 +757,7 @@ def create_app(
             try:
                 rec = await run_in_threadpool(
                     _register_recording, cls, session.lecture_id, part, head,
-                    session.size_bytes, session.uploaded_by, session.file_name,
+                    session.size_bytes, session.uploaded_by, session.file_name, started_at,
                 )
             finally:
                 # Success consumed the part file. On failure it is deleted too, so start a new upload.
@@ -757,20 +772,52 @@ def create_app(
         upload_locks.pop(upload_id, None)
         return Response(status_code=204)
 
+    def _photo_view(lecture_id: str, photo_id: str) -> dict:
+        lecture = store.lecture_by_id(db, lecture_id)
+        recs = store.recordings_for(db, lecture_id)
+        placed = store.placed_photos(lecture, recs, store.photos_for(db, lecture_id))
+        return next(p for p in placed if p["id"] == photo_id)
+
+    def _require_photo(request: Request, photo_id: str, action: str) -> tuple[dict, dict]:
+        """The uploader, an editor or the owner may change or remove a photo."""
+        actor = _actor(request)
+        photo = store.photo_by_id(db, photo_id)
+        lecture = store.lecture_by_id(db, photo["lecture_id"]) if photo else None
+        if photo is None or lecture is None or lecture["class_id"] != actor["class"]["id"]:
+            raise AppError(404, "not_found", "Photo not found.")
+        is_editor = store.ROLE_RANK[actor["role"]] >= store.ROLE_RANK["editor"]
+        who = actor["name"] or "Class member"
+        if not is_editor and (photo.get("uploaded_by") or "Class member") != who:
+            raise AppError(
+                403, "forbidden", f"Only the person who added a photo, or an editor, can {action}.",
+                details={"requiredRole": "editor", "yourRole": actor["role"]},
+            )
+        return photo, lecture
+
     @app.post("/v1/lectures/{lecture_id}/photos", status_code=201)
     async def upload_photo(
         request: Request,
         lecture_id: str,
         file: UploadFile = File(...),
-        timestampSec: str = Form(...),
+        timestampSec: str | None = Form(None),
         caption: str | None = Form(None),
+        capturedAt: str | None = Form(None),
+        tzOffsetMinutes: str | None = Form(None),
     ):
         cls, lecture = _require_lecture(request, lecture_id)
         if _lecture_processing(db, lecture):
             raise AppError(409, "lecture_processing", "This lecture is already being processed.")
-        timestamp = _finite_float(timestampSec, "timestampSec")
-        if timestamp < 0:
-            raise AppError(400, "invalid_request", "timestampSec cannot be negative.")
+        timestamp = None
+        if timestampSec is not None and timestampSec.strip() != "":
+            timestamp = _finite_float(timestampSec, "timestampSec")
+            if timestamp < 0:
+                raise AppError(400, "invalid_request", "timestampSec cannot be negative.")
+        client_taken = _clean_time(capturedAt, "capturedAt")
+        tz_minutes = None
+        if tzOffsetMinutes is not None and tzOffsetMinutes.strip() != "":
+            tz_minutes = int(_finite_float(tzOffsetMinutes, "tzOffsetMinutes"))
+            if abs(tz_minutes) > 14 * 60:
+                raise AppError(400, "invalid_request", "tzOffsetMinutes is out of range.")
         cap = _clean_text(caption, "caption", max_len=300, required=False) or None
         tmp, size, head = await _stream_to_temp(request, file, settings.max_photo_bytes, tmp_dir)
         try:
@@ -786,6 +833,8 @@ def create_app(
         except BaseException:
             tmp.unlink(missing_ok=True)
             raise
+        exif = photos_mod.read_exif_time(dest) if mime == "image/jpeg" else None
+        taken, source = photos_mod.capture_time(exif, client_taken, tz_minutes)
         original_name = _safe_filename(file.filename, "photo")
         with db.immediate():
             lecture = store.lecture_by_id(db, lecture_id)
@@ -796,8 +845,43 @@ def create_app(
                 storage.delete_path(settings.media_dir, rel)
                 raise AppError(409, "lecture_processing", "This lecture is already being processed.")
             store.add_asset(db, asset_id, cls["id"], lecture_id, "photo", mime, rel, size)
-            photo = store.add_photo(db, lecture_id, original_name, mime, timestamp, cap, asset_id)
-        return {"photo": serialize_photo(photo)}
+            photo = store.add_photo(
+                db, lecture_id, original_name, mime, timestamp, cap, asset_id,
+                uploaded_by=_actor(request)["name"] or "Class member",
+                captured_at=taken.isoformat().replace("+00:00", "Z") if taken else None,
+                capture_source=source,
+            )
+        return {"photo": _photo_view(lecture_id, photo["id"])}
+
+    @app.patch("/v1/photos/{photo_id}")
+    async def update_photo(request: Request, photo_id: str):
+        photo, _lecture = _require_photo(request, photo_id, "change it")
+        body = await _optional_json(request)
+        set_time = "timestampSec" in body
+        seconds = None
+        if set_time and body["timestampSec"] is not None:
+            value = body["timestampSec"]
+            if isinstance(value, bool) or not isinstance(value, (int, float)) or value != value or abs(value) == float("inf"):
+                raise AppError(400, "invalid_request", "timestampSec must be a number or null.")
+            if value < 0:
+                raise AppError(400, "invalid_request", "timestampSec cannot be negative.")
+            seconds = float(value)
+        set_caption = "caption" in body
+        cap = _clean_text(body.get("caption"), "caption", max_len=300, required=False) or None if set_caption else None
+        if not set_time and not set_caption:
+            raise AppError(400, "invalid_request", "Send timestampSec or caption.")
+        with db.immediate():
+            if store.photo_by_id(db, photo_id) is None:
+                raise AppError(404, "not_found", "Photo not found.")
+            store.update_photo(db, photo_id, timestamp_sec=seconds, set_time=set_time, caption=cap, set_caption=set_caption)
+        return {"photo": _photo_view(photo["lecture_id"], photo_id)}
+
+    @app.delete("/v1/photos/{photo_id}", status_code=204)
+    def delete_photo(request: Request, photo_id: str):
+        _require_photo(request, photo_id, "remove it")
+        with db.immediate():
+            store.delete_photo(db, settings.media_dir, photo_id)
+        return Response(status_code=204)
 
     def _review_flag(body: dict) -> bool:
         value = body.get("review", False)

@@ -8,7 +8,7 @@ import threading
 from pathlib import Path
 from typing import Any, Iterable
 
-SCHEMA_VERSION = 4
+SCHEMA_VERSION = 5
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS schema_migrations (
@@ -206,7 +206,17 @@ def _migrate_v4(conn: sqlite3.Connection) -> None:
     conn.execute("CREATE INDEX IF NOT EXISTS idx_flags_lecture ON flags(lecture_id, status)")
 
 
-MIGRATIONS = [(2, _migrate_v2), (3, _migrate_v3), (4, _migrate_v4)]
+def _migrate_v5(conn: sqlite3.Connection) -> None:
+    """Board photo matching: when a recording began, and how each photo got its place."""
+    _add_column(conn, "recordings", "started_at", "TEXT")
+    _add_column(conn, "photos", "uploaded_by", "TEXT")
+    _add_column(conn, "photos", "captured_at", "TEXT")
+    _add_column(conn, "photos", "capture_source", "TEXT")
+    # Every photo that exists today has a time a person typed.
+    _add_column(conn, "photos", "placement", "TEXT NOT NULL DEFAULT 'manual'")
+
+
+MIGRATIONS = [(2, _migrate_v2), (3, _migrate_v3), (4, _migrate_v4), (5, _migrate_v5)]
 
 
 def _connect(path: Path) -> sqlite3.Connection:

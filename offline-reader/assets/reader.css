@@ -102,3 +102,4 @@ h1 { font-family:inherit; font-weight:700; }
 .note-no { color:#7a5600; font-weight:700; }
 .wordmark { display:inline-flex; align-items:center; min-height:44px; }
 .segment small { color:#6f4c00; }
+.timeline-photo { margin:6px 0 14px 16px; } .photo figcaption { font-size:14px; }

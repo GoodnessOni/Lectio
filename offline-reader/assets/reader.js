@@ -48,17 +48,29 @@
     var sources = (note.sourceSegmentIds || []).map(function (id) { var seg = segmentById[id]; return '<button class="source" data-id="' + escapeAttr(id) + '">Open source at ' + (seg ? time(seg.startSec) : '') + '</button>'; }).join('');
     return '<article class="note"><div class="note-no">' + String(index + 1).padStart(2,'0') + '</div><div><h2>' + escapeHtml(note.heading) + '</h2><p>' + escapeHtml(note.body) + '</p>' + steps + sources + '</div></article>';
   }).join('') : '<p class="empty">No published notes in this pack.</p>';
+  var allPhotos = lecture.photos || [];
+  function photoSrc(photo) { return photo.imageUrl && !photo.imageUrl.match(/^https?:|^\//) ? photo.imageUrl : ''; }
+  function photoWhere(photo) {
+    if (photo.placement === 'unplaced' || photo.timestampSec == null) return 'Not placed on the timeline';
+    return 'At ' + time(photo.timestampSec) + (photo.placement === 'matched' ? ', placed from when it was taken' : '');
+  }
+  var photosBySegment = {};
+  allPhotos.forEach(function (photo) {
+    if (photo.placement !== 'unplaced' && photo.matchedSegmentId && photoSrc(photo)) (photosBySegment[photo.matchedSegmentId] = photosBySegment[photo.matchedSegmentId] || []).push(photo);
+  });
   var segments = lecture.transcript && lecture.transcript.segments || [];
   $('transcript').innerHTML = segments.length ? segments.map(function (segment) {
     var marker = markerBySegment[segment.id];
     var tag = marker ? '<span class="marker-tag">Unclear audio</span> ' : '';
     var note = marker && marker.note ? '<span class="marker-note">Editor note: ' + escapeHtml(marker.note) + '</span>' : '';
-    return '<button class="segment' + (marker ? ' has-marker' : '') + '" data-id="' + escapeAttr(segment.id) + '"><small>' + time(segment.startSec) + ' to ' + time(segment.endSec) + '</small>' + tag + escapeHtml(segment.text) + note + '</button>';
+    var inline = (photosBySegment[segment.id] || []).map(function (photo) { return '<figure class="photo timeline-photo"><img src="' + escapeAttr(photoSrc(photo)) + '" alt="' + escapeAttr(photo.caption || 'Lecture board photo') + '"/><figcaption>Board photo. ' + escapeHtml(photoWhere(photo)) + '</figcaption></figure>'; }).join('');
+    return '<button class="segment' + (marker ? ' has-marker' : '') + '" data-id="' + escapeAttr(segment.id) + '"><small>' + time(segment.startSec) + ' to ' + time(segment.endSec) + '</small>' + tag + escapeHtml(segment.text) + note + '</button>' + inline;
   }).join('') : '<p class="empty">No transcript was included.</p>';
-  var photos = lecture.photos || [];
+  var photos = allPhotos;
   $('photos').innerHTML = photos.length ? photos.map(function (photo) {
-    var src = photo.imageUrl && !photo.imageUrl.match(/^https?:|^\//) ? photo.imageUrl : '';
-    return src ? '<figure class="photo"><img src="' + escapeAttr(src) + '" alt="' + escapeAttr(photo.caption || 'Lecture board photo') + '"/><figcaption>' + escapeHtml(photo.caption || photo.fileName || 'Board photo') + '. ' + time(photo.timestampSec) + '</figcaption></figure>' : '';
+    var src = photoSrc(photo);
+    var related = photo.relatedNoteHeading ? ' Related note: ' + escapeHtml(photo.relatedNoteHeading) + '.' : '';
+    return src ? '<figure class="photo"><img src="' + escapeAttr(src) + '" alt="' + escapeAttr(photo.caption || 'Lecture board photo') + '"/><figcaption>' + escapeHtml(photo.caption || photo.fileName || 'Board photo') + '. ' + escapeHtml(photoWhere(photo)) + '.' + related + '</figcaption></figure>' : '';
   }).join('') || '<p class="empty">No board photo files were included.</p>' : '<p class="empty">No board photo files were included.</p>';
   var questions = lecture.questions || [];
   $('questions').innerHTML = questions.length ? questions.map(function (question, index) {
