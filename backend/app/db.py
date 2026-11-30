@@ -8,7 +8,7 @@ import threading
 from pathlib import Path
 from typing import Any, Iterable
 
-SCHEMA_VERSION = 5
+SCHEMA_VERSION = 6
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS schema_migrations (
@@ -216,7 +216,14 @@ def _migrate_v5(conn: sqlite3.Connection) -> None:
     _add_column(conn, "photos", "placement", "TEXT NOT NULL DEFAULT 'manual'")
 
 
-MIGRATIONS = [(2, _migrate_v2), (3, _migrate_v3), (4, _migrate_v4), (5, _migrate_v5)]
+def _migrate_v6(conn: sqlite3.Connection) -> None:
+    """Class invitation can be replaced or cancelled. Every existing invitation stays active."""
+    _add_column(conn, "classes", "invite_active", "INTEGER NOT NULL DEFAULT 1")
+    _add_column(conn, "classes", "invite_changed_at", "TEXT")
+    _add_column(conn, "classes", "invite_changed_by", "TEXT")
+
+
+MIGRATIONS = [(2, _migrate_v2), (3, _migrate_v3), (4, _migrate_v4), (5, _migrate_v5), (6, _migrate_v6)]
 
 
 def _connect(path: Path) -> sqlite3.Connection:

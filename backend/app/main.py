@@ -41,6 +41,7 @@ logging.basicConfig(level=logging.INFO, format="%(levelname)s %(name)s %(message
 
 DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 INVITE_HEADER = "x-invite-token"
+INVITE_NOT_VALID = "This invitation is not valid any more. Ask an editor or the owner of the class for a new link."
 MEMBER_HEADER = "x-member-token"
 JSON_BODY_MAX = 64 * 1024
 
@@ -177,7 +178,7 @@ def _require_token(request: Request) -> str:
 def _class_from_token(db: Database, token: str) -> dict:
     cls = store.class_by_token(db, token)
     if cls is None:
-        raise AppError(401, "unauthorized", "Invalid invite token.")
+        raise AppError(401, "unauthorized", INVITE_NOT_VALID)
     return cls
 
 
@@ -403,7 +404,10 @@ def create_app(
             "id": cls["id"],
             "courseCode": cls["course_code"],
             "title": cls["title"],
-            "inviteToken": cls["invite_token"] if include_invite else None,
+            "inviteToken": cls["invite_token"] if include_invite and cls.get("invite_active", 1) else None,
+            "inviteActive": bool(cls.get("invite_active", 1)) if include_invite else None,
+            "inviteChangedAt": cls.get("invite_changed_at") if include_invite else None,
+            "inviteChangedBy": cls.get("invite_changed_by") if include_invite else None,
             "createdAt": cls.get("created_at"),
         }
 
@@ -432,7 +436,7 @@ def create_app(
         with db.immediate():
             cls = store.class_by_token(db, token)
             if cls is None:
-                raise AppError(401, "unauthorized", "Invalid invite token.")
+                raise AppError(401, "unauthorized", INVITE_NOT_VALID)
             outcome, member, member_token = store.join_member(db, cls["id"], name)
             if outcome == "taken":
                 raise AppError(
@@ -482,6 +486,22 @@ def create_app(
             "subjects": subjects,
             "lectures": lectures,
         }
+
+    @app.post("/v1/classes/{class_id}/invite/rotate")
+    def rotate_invite(request: Request, class_id: str):
+        _require_class(request, class_id)
+        actor = _require_role(request, "editor", "replace the invitation")
+        with db.immediate():
+            cls = store.rotate_invite(db, class_id, actor["name"] or "Class editor")
+        return {"class": _class_payload(cls, include_invite=True)}
+
+    @app.delete("/v1/classes/{class_id}/invite")
+    def cancel_invite(request: Request, class_id: str):
+        _require_class(request, class_id)
+        actor = _require_role(request, "editor", "cancel the invitation")
+        with db.immediate():
+            cls = store.cancel_invite(db, class_id, actor["name"] or "Class editor")
+        return {"class": _class_payload(cls, include_invite=True)}
 
     @app.delete("/v1/classes/{class_id}", status_code=204)
     def delete_class(request: Request, class_id: str):

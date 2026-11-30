@@ -9,6 +9,8 @@ Routes and JSON field names follow `contract.md`. No silent renames.
 | POST | `/v1/classes` | 201 |
 | POST | `/v1/classes/join` | 200 |
 | GET | `/v1/classes/{classId}` | 200 |
+| POST | `/v1/classes/{classId}/invite/rotate` | 200, editor or owner |
+| DELETE | `/v1/classes/{classId}/invite` | 200, editor or owner |
 | DELETE | `/v1/classes/{classId}` | 204 |
 | POST | `/v1/classes/{classId}/lectures` | 201 |
 | GET | `/v1/lectures/{lectureId}` | 200 |

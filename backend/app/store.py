@@ -17,8 +17,27 @@ def class_by_id(db: Database, class_id: str) -> dict | None:
 
 
 def class_by_token(db: Database, token: str) -> dict | None:
-    row = db.execute("SELECT * FROM classes WHERE invite_token = ?", (token,)).fetchone()
+    """The class that this invitation opens. A replaced or cancelled invitation opens nothing."""
+    row = db.execute("SELECT * FROM classes WHERE invite_token = ? AND invite_active = 1", (token,)).fetchone()
     return dict(row) if row else None
+
+
+def rotate_invite(db: Database, class_id: str, by: str) -> dict:
+    """Replace the invitation. The old link stops working at once. Members keep their own tokens."""
+    db.execute(
+        "UPDATE classes SET invite_token = ?, invite_active = 1, invite_changed_at = ?, invite_changed_by = ? WHERE id = ?",
+        (new_invite_token(), utc_now(), by, class_id),
+    )
+    return class_by_id(db, class_id)  # type: ignore[return-value]
+
+
+def cancel_invite(db: Database, class_id: str, by: str) -> dict:
+    """Turn invitations off. The stored token is replaced as well, so the old link can never come back."""
+    db.execute(
+        "UPDATE classes SET invite_token = ?, invite_active = 0, invite_changed_at = ?, invite_changed_by = ? WHERE id = ?",
+        (new_invite_token(), utc_now(), by, class_id),
+    )
+    return class_by_id(db, class_id)  # type: ignore[return-value]
 
 
 ROLES = ("member", "editor", "owner")

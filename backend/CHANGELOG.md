@@ -1,5 +1,13 @@
 # Lectio backend changelog
 
+## 2026-11-30 (Africa/Lagos) - replace or cancel the class invitation
+
+- `POST /v1/classes/{id}/invite/rotate` replaces the invitation and `DELETE /v1/classes/{id}/invite` cancels it. Editors and the owner only.
+- The old link stops working at once, for joining and for requests that carry only the invitation. A cancelled or replaced link never works again. Members keep their own tokens, names and roles.
+- Editors see `inviteActive`, `inviteChangedAt` and `inviteChangedBy` on the class. Members see none of them.
+- Schema version 6 (three columns on `classes`). Every existing class stays open.
+- New tests in `tests/test_invite.py`.
+
 ## 2026-11-29 (Africa/Lagos) - board photo matching
 
 - A board photo is placed on the lecture timeline from a typed moment, or from the time it was taken compared with when the recording began. A photo that cannot be matched is left unplaced with a reason. Nothing is guessed.
