@@ -21,7 +21,7 @@ from typing import Any, Iterable
 
 log = logging.getLogger("lectio.db")
 
-SCHEMA_VERSION = 7
+SCHEMA_VERSION = 8
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS schema_migrations (
@@ -262,8 +262,47 @@ def _migrate_v7(conn: sqlite3.Connection) -> None:
 
 
 
+def _migrate_v8(conn: Any) -> None:
+    """Class > Courses. A class is a student group with a name; each course has its own weekly times.
+
+    The classes table keeps its `title` column, which is now the class name, and its `course_code`
+    column, which is only read for old data. The subjects table is the course table: it gains
+    units and lecturer. Weekly times live in course_slots. Every class that has no course yet gets
+    one built from its old course code and title, so no lecture is left without a course.
+    """
+    _add_column(conn, "classes", "level", "TEXT")
+    _add_column(conn, "classes", "department", "TEXT")
+    _add_column(conn, "classes", "session", "TEXT")
+    _add_column(conn, "subjects", "units", "INTEGER")
+    _add_column(conn, "subjects", "lecturer", "TEXT")
+    conn.execute(
+        "CREATE TABLE IF NOT EXISTS course_slots ("
+        "id TEXT PRIMARY KEY, course_id TEXT NOT NULL, class_id TEXT NOT NULL, day TEXT NOT NULL, "
+        "start_time TEXT NOT NULL, end_time TEXT NOT NULL, venue TEXT, created_at TEXT NOT NULL, "
+        "FOREIGN KEY (course_id) REFERENCES subjects(id) ON DELETE CASCADE)"
+    )
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_course_slots_course ON course_slots(course_id)")
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_course_slots_class ON course_slots(class_id)")
+    from .ids import new_id, utc_now
+
+    for cls in conn.execute(
+        "SELECT id, course_code, title, created_at FROM classes "
+        "WHERE NOT EXISTS (SELECT 1 FROM subjects WHERE subjects.class_id = classes.id)"
+    ).fetchall():
+        course_id = new_id("sub")
+        conn.execute(
+            "INSERT INTO subjects(id, class_id, code, title, created_by, created_at) VALUES (?,?,?,?,?,?)",
+            (course_id, cls["id"], cls["course_code"] or "Course", cls["title"], None, cls["created_at"] or utc_now()),
+        )
+        conn.execute(
+            "UPDATE lectures SET subject_id = ? WHERE class_id = ? AND subject_id IS NULL",
+            (course_id, cls["id"]),
+        )
+
+
 MIGRATIONS = [
     (2, _migrate_v2), (3, _migrate_v3), (4, _migrate_v4), (5, _migrate_v5), (6, _migrate_v6), (7, _migrate_v7),
+    (8, _migrate_v8),
 ]
 
 
@@ -414,7 +453,7 @@ class Database(_BaseDatabase):
 
 # ---------------------------------------------------------------- PostgreSQL
 
-_PG_ROWID_TABLES = re.compile(r"CREATE TABLE IF NOT EXISTS (members|subjects|flags|courses) \(")
+_PG_ROWID_TABLES = re.compile(r"CREATE TABLE IF NOT EXISTS (members|subjects|flags) \(")
 _PG_REAL = re.compile(r"\bREAL\b")
 
 
@@ -422,7 +461,7 @@ def pg_sql(sql: str, with_params: bool = True) -> str:
     """Rewrite one SQLite flavoured statement for PostgreSQL.
 
     ? becomes %s, REAL becomes DOUBLE PRECISION, and the few tables that are listed in insertion
-    order (members, subjects, flags, courses) get a rowid column so ORDER BY ... rowid still works.
+    order (members, subjects, flags) get a rowid column so ORDER BY ... rowid still works.
     """
     # A literal percent sign only needs doubling when psycopg will run placeholder substitution.
     out = sql.replace("%", "%%").replace("?", "%s") if with_params else sql

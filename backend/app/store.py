@@ -43,19 +43,41 @@ ROLES = ("member", "editor", "owner")
 ROLE_RANK = {"member": 1, "editor": 2, "owner": 3}
 
 
-def create_class(db: Database, course_code: str, title: str, created_by: str) -> dict:
-    """Create a class with its first subject. The creator becomes the owner with a personal token."""
+DAYS = ("mon", "tue", "wed", "thu", "fri", "sat", "sun")
+MAX_SLOTS_PER_COURSE = 14
+MAX_COURSES_PER_CLASS = 40
+
+
+def create_class(
+    db: Database,
+    name: str,
+    created_by: str,
+    *,
+    level: str | None = None,
+    department: str | None = None,
+    session: str | None = None,
+    legacy_course_code: str | None = None,
+) -> dict:
+    """Create a class (a student group). The creator becomes the owner with a personal token.
+
+    A class starts with no courses, except when an older client sends a course code: then that
+    course is created too and the class takes its title as its name.
+    """
     now = utc_now()
     cls = {
         "id": new_id("cls"),
-        "course_code": course_code,
-        "title": title,
+        "course_code": legacy_course_code or "",
+        "title": name,
+        "level": level,
+        "department": department,
+        "session": session,
         "invite_token": new_invite_token(),
         "created_at": now,
     }
     db.execute(
-        "INSERT INTO classes(id, course_code, title, invite_token, created_at) VALUES (?,?,?,?,?)",
-        (cls["id"], course_code, title, cls["invite_token"], now),
+        "INSERT INTO classes(id, course_code, title, level, department, session, invite_token, created_at) "
+        "VALUES (?,?,?,?,?,?,?,?)",
+        (cls["id"], cls["course_code"], name, level, department, session, cls["invite_token"], now),
     )
     owner_token = new_member_token()
     db.execute(
@@ -64,18 +86,82 @@ def create_class(db: Database, course_code: str, title: str, created_by: str) ->
         (cls["id"], created_by, now, "owner", owner_token, now),
     )
     cls["owner_token"] = owner_token
-    cls["subject"] = create_subject(db, cls["id"], course_code, title, created_by)
+    cls["subject"] = (
+        create_subject(db, cls["id"], legacy_course_code, name, created_by) if legacy_course_code else None
+    )
     return cls
 
 
-def create_subject(db: Database, class_id: str, code: str, title: str, created_by: str | None) -> dict:
+def update_class(db: Database, class_id: str, fields: dict) -> dict:
+    """fields uses column names: title (the class name), level, department, session."""
+    assert set(fields) <= {"title", "level", "department", "session"}
+    if fields:
+        sets = ", ".join(f"{name} = ?" for name in fields)
+        db.execute(f"UPDATE classes SET {sets} WHERE id = ?", (*fields.values(), class_id))
+    return class_by_id(db, class_id)  # type: ignore[return-value]
+
+
+def create_subject(
+    db: Database, class_id: str, code: str, title: str, created_by: str | None,
+    units: int | None = None, lecturer: str | None = None,
+) -> dict:
+    """A course in a class. The table is still called subjects."""
     now = utc_now()
     subject_id = new_id("sub")
     db.execute(
-        "INSERT INTO subjects(id, class_id, code, title, created_by, created_at) VALUES (?,?,?,?,?,?)",
-        (subject_id, class_id, code, title, created_by, now),
+        "INSERT INTO subjects(id, class_id, code, title, created_by, created_at, units, lecturer) VALUES (?,?,?,?,?,?,?,?)",
+        (subject_id, class_id, code, title, created_by, now, units, lecturer),
     )
     return subject_by_id(db, subject_id)  # type: ignore[return-value]
+
+
+def update_subject(db: Database, subject_id: str, fields: dict) -> dict:
+    """fields uses column names: code, title, units, lecturer."""
+    assert set(fields) <= {"code", "title", "units", "lecturer"}
+    if fields:
+        sets = ", ".join(f"{name} = ?" for name in fields)
+        db.execute(f"UPDATE subjects SET {sets} WHERE id = ?", (*fields.values(), subject_id))
+    return subject_by_id(db, subject_id)  # type: ignore[return-value]
+
+
+def lesson_count_for_subject(db: Database, subject_id: str) -> int:
+    return db.execute("SELECT COUNT(*) AS n FROM lectures WHERE subject_id = ?", (subject_id,)).fetchone()["n"]
+
+
+def delete_subject(db: Database, subject_id: str) -> None:
+    db.execute("DELETE FROM course_slots WHERE course_id = ?", (subject_id,))
+    db.execute("DELETE FROM subjects WHERE id = ?", (subject_id,))
+
+
+def slots_for_class(db: Database, class_id: str) -> dict[str, list[dict]]:
+    """Weekly times of every course in the class, keyed by course id, in week order."""
+    rows = db.execute("SELECT * FROM course_slots WHERE class_id = ?", (class_id,)).fetchall()
+    grouped: dict[str, list[dict]] = {}
+    for row in rows:
+        grouped.setdefault(row["course_id"], []).append(dict(row))
+    for items in grouped.values():
+        items.sort(key=lambda r: (DAYS.index(r["day"]) if r["day"] in DAYS else 9, r["start_time"], r["id"]))
+    return grouped
+
+
+def slots_for_subject(db: Database, subject_id: str) -> list[dict]:
+    rows = db.execute("SELECT * FROM course_slots WHERE course_id = ?", (subject_id,)).fetchall()
+    items = [dict(r) for r in rows]
+    items.sort(key=lambda r: (DAYS.index(r["day"]) if r["day"] in DAYS else 9, r["start_time"], r["id"]))
+    return items
+
+
+def replace_slots(db: Database, subject_id: str, class_id: str, slots: list[dict]) -> list[dict]:
+    """Replace a course's whole weekly timetable. Each slot: day, start, end, venue."""
+    db.execute("DELETE FROM course_slots WHERE course_id = ?", (subject_id,))
+    now = utc_now()
+    for slot in slots:
+        db.execute(
+            "INSERT INTO course_slots(id, course_id, class_id, day, start_time, end_time, venue, created_at) "
+            "VALUES (?,?,?,?,?,?,?,?)",
+            (new_id("slt"), subject_id, class_id, slot["day"], slot["start"], slot["end"], slot.get("venue"), now),
+        )
+    return slots_for_subject(db, subject_id)
 
 
 def subject_by_id(db: Database, subject_id: str) -> dict | None:
@@ -91,20 +177,33 @@ def subjects_for_class(db: Database, class_id: str) -> list[dict]:
     return [dict(r) for r in rows]
 
 
-def default_subject(db: Database, class_id: str) -> dict:
+def default_subject(db: Database, class_id: str) -> dict | None:
+    """The first course of the class, or None when the class has none yet."""
     existing = subjects_for_class(db, class_id)
-    if existing:
-        return existing[0]
-    cls = class_by_id(db, class_id) or {}
-    return create_subject(db, class_id, cls.get("course_code", "Course"), cls.get("title", "Course"), None)
+    return existing[0] if existing else None
 
 
-def serialize_subject(subject: dict, lesson_count: int = 0) -> dict:
+def serialize_slot(slot: dict) -> dict:
+    return {
+        "id": slot["id"],
+        "day": slot["day"],
+        "start": slot["start_time"],
+        "end": slot["end_time"],
+        "venue": slot.get("venue"),
+    }
+
+
+def serialize_subject(subject: dict, lesson_count: int = 0, slots: list[dict] | None = None) -> dict:
+    """A course. Also served under the older name `subject` by the API."""
     return {
         "id": subject["id"],
         "classId": subject["class_id"],
         "code": subject["code"],
         "title": subject["title"],
+        "units": subject.get("units"),
+        "lecturer": subject.get("lecturer"),
+        "schedule": [serialize_slot(item) for item in (slots or [])],
+        "createdBy": subject.get("created_by"),
         "createdAt": subject["created_at"],
         "lessonCount": lesson_count,
     }
@@ -192,7 +291,8 @@ def create_lecture(
 ) -> dict:
     now = utc_now()
     if subject_id is None:
-        subject_id = default_subject(db, class_id)["id"]
+        first = default_subject(db, class_id)
+        subject_id = first["id"] if first else None
     lec = {
         "id": new_id("lec"),
         "class_id": class_id,
@@ -741,6 +841,7 @@ def delete_class(db: Database, media, class_id: str) -> None:
     for row in lectures:
         delete_lecture(db, media, row["id"])
     db.execute("DELETE FROM members WHERE class_id = ?", (class_id,))
+    db.execute("DELETE FROM course_slots WHERE class_id = ?", (class_id,))
     db.execute("DELETE FROM subjects WHERE class_id = ?", (class_id,))
     db.execute("DELETE FROM classes WHERE id = ?", (class_id,))
     media.delete_class(class_id)
@@ -876,6 +977,8 @@ def serialize_lecture(
         "id": lecture["id"],
         "classId": lecture["class_id"],
         "courseCode": subject["code"] if subject else course_code,
+        "courseId": lecture.get("subject_id"),
+        "courseTitle": subject["title"] if subject else None,
         "subjectId": lecture.get("subject_id"),
         "subjectCode": subject["code"] if subject else course_code,
         "subjectTitle": subject["title"] if subject else None,

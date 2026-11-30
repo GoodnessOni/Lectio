@@ -142,6 +142,52 @@ def _clean_text(value: Any, field: str, *, max_len: int, required: bool = True) 
     return text
 
 
+_TIME_RE = re.compile(r"^([01]\d|2[0-3]):[0-5]\d$")
+
+
+def _clean_optional(value: Any, field: str, *, max_len: int) -> str | None:
+    text = _clean_text(value, field, max_len=max_len, required=False)
+    return text or None
+
+
+def _clean_units(value: Any) -> int | None:
+    if value is None or value == "":
+        return None
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or value != int(value) or not 0 <= value <= 30:
+        raise AppError(400, "invalid_request", "units must be a whole number from 0 to 30.")
+    return int(value)
+
+
+def _clean_schedule(value: Any) -> list[dict]:
+    """Weekly times for one course: [{day, start, end, venue}]. day is mon to sun, times are HH:MM."""
+    if value is None:
+        return []
+    if not isinstance(value, list):
+        raise AppError(400, "invalid_request", "schedule must be a list.")
+    if len(value) > store.MAX_SLOTS_PER_COURSE:
+        raise AppError(400, "invalid_request", f"A course can have at most {store.MAX_SLOTS_PER_COURSE} weekly times.")
+    out, seen = [], set()
+    for item in value:
+        if not isinstance(item, dict):
+            raise AppError(400, "invalid_request", "Each weekly time must be an object.")
+        day = _clean_text(item.get("day"), "day", max_len=12).lower()[:3]
+        if day not in store.DAYS:
+            raise AppError(400, "invalid_request", "day must be one of mon, tue, wed, thu, fri, sat, sun.")
+        start = _clean_text(item.get("start"), "start", max_len=5)
+        end = _clean_text(item.get("end"), "end", max_len=5)
+        if not _TIME_RE.match(start) or not _TIME_RE.match(end):
+            raise AppError(400, "invalid_request", "start and end must be times like 09:00.")
+        if end <= start:
+            raise AppError(400, "invalid_request", "A class must end after it starts.")
+        venue = _clean_optional(item.get("venue"), "venue", max_len=120)
+        key = (day, start, end)
+        if key in seen:
+            raise AppError(400, "invalid_request", "The same weekly time is listed twice.")
+        seen.add(key)
+        out.append({"day": day, "start": start, "end": end, "venue": venue})
+    return out
+
+
 def _safe_filename(name: str | None, fallback: str) -> str:
     raw = (name or "").replace("\\", "/").replace("\x00", "")
     base = Path(raw).name.strip()
@@ -408,11 +454,27 @@ def create_app(
     def health():
         return {"ok": True}
 
+    def _first_course_code(cls: dict) -> str | None:
+        first = store.default_subject(db, cls["id"])
+        return first["code"] if first else (cls.get("course_code") or None)
+
+    def _course_views(class_id: str, counts: dict | None = None) -> list[dict]:
+        slots = store.slots_for_class(db, class_id)
+        return [
+            store.serialize_subject(row, (counts or {}).get(row["id"], 0), slots.get(row["id"], []))
+            for row in store.subjects_for_class(db, class_id)
+        ]
+
     def _class_payload(cls: dict, *, include_invite: bool) -> dict:
         return {
             "id": cls["id"],
-            "courseCode": cls["course_code"],
+            "name": cls["title"],
+            "level": cls.get("level"),
+            "department": cls.get("department"),
+            "session": cls.get("session"),
+            # Older clients read title and courseCode. title is the class name; courseCode is the first course.
             "title": cls["title"],
+            "courseCode": _first_course_code(cls),
             "inviteToken": cls["invite_token"] if include_invite and cls.get("invite_active", 1) else None,
             "inviteActive": bool(cls.get("invite_active", 1)) if include_invite else None,
             "inviteChangedAt": cls.get("invite_changed_at") if include_invite else None,
@@ -423,19 +485,90 @@ def create_app(
     def _can_see_invite(actor: dict) -> bool:
         return store.ROLE_RANK[actor["role"]] >= store.ROLE_RANK["editor"]
 
+    def _course_fields(body: dict, *, partial: bool = False) -> dict:
+        """Column values from a course body. With partial=True only the keys that were sent are returned."""
+        fields: dict = {}
+        if not partial or "code" in body:
+            fields["code"] = _clean_text(body.get("code"), "code", max_len=40)
+        if not partial or "title" in body:
+            fields["title"] = _clean_text(body.get("title"), "title", max_len=200)
+        if not partial or "units" in body:
+            fields["units"] = _clean_units(body.get("units"))
+        if not partial or "lecturer" in body:
+            fields["lecturer"] = _clean_optional(body.get("lecturer"), "lecturer", max_len=120)
+        return fields
+
+    def _same_code_taken(class_id: str, code: str, except_id: str | None = None) -> bool:
+        return any(
+            row["code"].strip().lower() == code.lower() and row["id"] != except_id
+            for row in store.subjects_for_class(db, class_id)
+        )
+
     @app.post("/v1/classes", status_code=201)
     async def create_class(request: Request):
+        """A class is a student group with a name. Courses are added to it (here or later).
+
+        Older clients that send courseCode and title still work: the class is named after the
+        title and that one course is created.
+        """
         body = await _optional_json(request)
-        course = _clean_text(body.get("courseCode"), "courseCode", max_len=80)
-        title = _clean_text(body.get("title"), "title", max_len=200)
         created_by = _clean_text(body.get("createdByDisplayName"), "createdByDisplayName", max_len=80)
+        legacy_code = None
+        if body.get("name") is None and body.get("courseCode") is not None:
+            legacy_code = _clean_text(body.get("courseCode"), "courseCode", max_len=80)
+            name = _clean_text(body.get("title"), "title", max_len=200)
+        else:
+            name = _clean_text(body.get("name"), "name", max_len=120)
+        level = _clean_optional(body.get("level"), "level", max_len=40)
+        department = _clean_optional(body.get("department"), "department", max_len=120)
+        session = _clean_optional(body.get("session"), "session", max_len=40)
+        courses_in = body.get("courses")
+        if courses_in is None:
+            courses_in = []
+        if not isinstance(courses_in, list) or len(courses_in) > store.MAX_COURSES_PER_CLASS:
+            raise AppError(400, "invalid_request", f"courses must be a list of at most {store.MAX_COURSES_PER_CLASS}.")
+        prepared = []
+        for item in courses_in:
+            if not isinstance(item, dict):
+                raise AppError(400, "invalid_request", "Each course must be an object.")
+            prepared.append((_course_fields(item), _clean_schedule(item.get("schedule"))))
+        codes = [fields["code"].lower() for fields, _ in prepared]
+        if len(set(codes)) != len(codes):
+            raise AppError(400, "invalid_request", "Two courses have the same code.")
         with db.immediate():
-            cls = store.create_class(db, course, title, created_by)
+            cls = store.create_class(
+                db, name, created_by, level=level, department=department, session=session,
+                legacy_course_code=legacy_code,
+            )
+            for fields, slots in prepared:
+                course = store.create_subject(
+                    db, cls["id"], fields["code"], fields["title"], created_by, fields["units"], fields["lecturer"]
+                )
+                store.replace_slots(db, course["id"], cls["id"], slots)
+        courses = _course_views(cls["id"])
         return {
             "class": _class_payload(cls, include_invite=True),
             "member": {"displayName": created_by, "role": "owner", "memberToken": cls["owner_token"]},
-            "subject": store.serialize_subject(cls["subject"]),
+            "courses": courses,
+            "subject": courses[0] if courses else None,
         }
+
+    @app.patch("/v1/classes/{class_id}")
+    async def update_class(request: Request, class_id: str):
+        cls = _require_class(request, class_id)
+        _require_role(request, "editor", "change the class details")
+        body = await _optional_json(request)
+        fields: dict = {}
+        if "name" in body:
+            fields["title"] = _clean_text(body.get("name"), "name", max_len=120)
+        for key, limit in (("level", 40), ("department", 120), ("session", 40)):
+            if key in body:
+                fields[key] = _clean_optional(body.get(key), key, max_len=limit)
+        if not fields:
+            raise AppError(400, "invalid_request", "Send name, level, department or session.")
+        with db.immediate():
+            cls = store.update_class(db, cls["id"], fields)
+        return {"class": _class_payload(cls, include_invite=True)}
 
     @app.post("/v1/classes/join")
     async def join_class(request: Request):
@@ -455,7 +588,11 @@ def create_app(
                     "or ask the class owner for help.",
                 )
         return {
-            "class": {"id": cls["id"], "courseCode": cls["course_code"], "title": cls["title"]},
+            "class": {
+                "id": cls["id"], "name": cls["title"], "level": cls.get("level"),
+                "department": cls.get("department"), "session": cls.get("session"),
+                "title": cls["title"], "courseCode": _first_course_code(cls),
+            },
             "member": {
                 "displayName": name,
                 "role": member["role"],
@@ -478,21 +615,20 @@ def create_app(
                 "status": item["status"],
                 "revision": item["revision"],
                 "updatedAt": item["updated_at"],
-                "subjectId": item.get("subject_id") or default["id"],
+                "courseId": item.get("subject_id") or (default["id"] if default else None),
+                "subjectId": item.get("subject_id") or (default["id"] if default else None),
             }
             for item in raw_lectures
         ]
         counts: dict[str, int] = {}
         for item in lectures:
             counts[item["subjectId"]] = counts.get(item["subjectId"], 0) + 1
-        subjects = [
-            store.serialize_subject(row, counts.get(row["id"], 0))
-            for row in store.subjects_for_class(db, cls["id"])
-        ]
+        courses = _course_views(cls["id"], counts)
         return {
             "class": _class_payload(cls, include_invite=_can_see_invite(actor)),
             "me": {"role": actor["role"], "displayName": actor["name"]},
-            "subjects": subjects,
+            "courses": courses,
+            "subjects": courses,
             "lectures": lectures,
         }
 
@@ -545,16 +681,98 @@ def create_app(
             target = store.member_by_name(db, class_id, name)
         return {"member": store.serialize_member(target)}
 
+    def _require_course_role(request: Request, action: str) -> dict:
+        return _require_role(request, request.app.state.settings.course_role, action)
+
+    @app.get("/v1/classes/{class_id}/courses")
+    def list_courses(request: Request, class_id: str):
+        cls = _require_class(request, class_id)
+        counts: dict[str, int] = {}
+        for item in store.lectures_for_class(db, cls["id"]):
+            if item.get("subject_id"):
+                counts[item["subject_id"]] = counts.get(item["subject_id"], 0) + 1
+        return {"courses": _course_views(cls["id"], counts)}
+
+    async def _add_course(request: Request, class_id: str) -> dict:
+        cls = _require_class(request, class_id)
+        actor = _require_course_role(request, "add a course")
+        body = await _optional_json(request)
+        fields = _course_fields(body)
+        slots = _clean_schedule(body.get("schedule"))
+        with db.immediate():
+            if len(store.subjects_for_class(db, cls["id"])) >= store.MAX_COURSES_PER_CLASS:
+                raise AppError(400, "course_limit", f"A class can have at most {store.MAX_COURSES_PER_CLASS} courses.")
+            if _same_code_taken(cls["id"], fields["code"]):
+                raise AppError(409, "course_exists", "This class already has a course with that code.")
+            course = store.create_subject(
+                db, cls["id"], fields["code"], fields["title"], actor["name"], fields["units"], fields["lecturer"]
+            )
+            store.replace_slots(db, course["id"], cls["id"], slots)
+        return store.serialize_subject(course, 0, store.slots_for_subject(db, course["id"]))
+
+    @app.post("/v1/classes/{class_id}/courses", status_code=201)
+    async def create_course(request: Request, class_id: str):
+        return {"course": await _add_course(request, class_id)}
+
     @app.post("/v1/classes/{class_id}/subjects", status_code=201)
     async def create_subject(request: Request, class_id: str):
-        cls = _require_class(request, class_id)
-        actor = _require_role(request, "editor", "add a subject")
+        """The older name for a course."""
+        course = await _add_course(request, class_id)
+        return {"subject": course, "course": course}
+
+    def _require_course(request: Request, course_id: str) -> tuple[dict, dict]:
+        cls = _actor(request)["class"]
+        course = store.subject_by_id(db, course_id)
+        if course is None or course["class_id"] != cls["id"]:
+            raise AppError(404, "not_found", "Course not found.")
+        return cls, course
+
+    @app.patch("/v1/courses/{course_id}")
+    async def update_course(request: Request, course_id: str):
+        cls, course = _require_course(request, course_id)
+        _require_course_role(request, "change a course")
         body = await _optional_json(request)
-        code = _clean_text(body.get("code"), "code", max_len=80)
-        title = _clean_text(body.get("title"), "title", max_len=200)
+        fields = _course_fields(body, partial=True)
+        has_schedule = "schedule" in body
+        if not fields and not has_schedule:
+            raise AppError(400, "invalid_request", "Send code, title, units, lecturer or schedule.")
+        slots = _clean_schedule(body.get("schedule")) if has_schedule else None
         with db.immediate():
-            subject = store.create_subject(db, cls["id"], code, title, actor["name"])
-        return {"subject": store.serialize_subject(subject)}
+            if store.subject_by_id(db, course_id) is None:
+                raise AppError(404, "not_found", "Course not found.")
+            if "code" in fields and _same_code_taken(cls["id"], fields["code"], except_id=course_id):
+                raise AppError(409, "course_exists", "This class already has a course with that code.")
+            course = store.update_subject(db, course_id, fields)
+            if slots is not None:
+                store.replace_slots(db, course_id, cls["id"], slots)
+        return {"course": store.serialize_subject(
+            course, store.lesson_count_for_subject(db, course_id), store.slots_for_subject(db, course_id))}
+
+    @app.put("/v1/courses/{course_id}/schedule")
+    async def set_course_schedule(request: Request, course_id: str):
+        cls, course = _require_course(request, course_id)
+        _require_course_role(request, "change a course")
+        body = await _optional_json(request)
+        slots = _clean_schedule(body.get("schedule") if "schedule" in body else body.get("slots"))
+        with db.immediate():
+            if store.subject_by_id(db, course_id) is None:
+                raise AppError(404, "not_found", "Course not found.")
+            store.replace_slots(db, course_id, cls["id"], slots)
+        return {"course": store.serialize_subject(
+            course, store.lesson_count_for_subject(db, course_id), store.slots_for_subject(db, course_id))}
+
+    @app.delete("/v1/courses/{course_id}", status_code=204)
+    def delete_course(request: Request, course_id: str):
+        _require_course(request, course_id)
+        _require_course_role(request, "remove a course")
+        with db.immediate():
+            if store.lesson_count_for_subject(db, course_id):
+                raise AppError(
+                    409, "course_has_lessons",
+                    "This course still has lessons. Remove its lessons first, then remove the course.",
+                )
+            store.delete_subject(db, course_id)
+        return Response(status_code=204)
 
     @app.post("/v1/classes/{class_id}/lectures", status_code=201)
     async def create_lecture(request: Request, class_id: str):
@@ -564,12 +782,14 @@ def create_app(
         lecture_date = _clean_text(body.get("lectureDate"), "lectureDate", max_len=32)
         if not DATE_RE.match(lecture_date):
             raise AppError(400, "invalid_request", "lectureDate must be YYYY-MM-DD.")
-        subject_id = body.get("subjectId")
+        subject_id = body.get("courseId") if body.get("courseId") is not None else body.get("subjectId")
+        if subject_id is None and store.default_subject(db, cls["id"]) is None:
+            raise AppError(400, "course_required", "Add a course to this class first, then add lessons to it.")
         if subject_id is not None:
-            subject_id = _clean_text(subject_id, "subjectId", max_len=80)
+            subject_id = _clean_text(subject_id, "courseId", max_len=80)
             subject = store.subject_by_id(db, subject_id)
             if subject is None or subject["class_id"] != cls["id"]:
-                raise AppError(404, "not_found", "Subject not found.")
+                raise AppError(404, "not_found", "Course not found.")
         with db.immediate():
             lecture = store.create_lecture(db, cls["id"], title, lecture_date, subject_id)
         # Reload after commit

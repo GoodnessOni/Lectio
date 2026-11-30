@@ -1,5 +1,6 @@
-import pytest
 """Class > Subject > Lesson, and the owner / editor / member roles."""
+
+import pytest
 
 import sqlite3
 
