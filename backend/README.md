@@ -89,6 +89,30 @@ The zip is packaged only after these files exist:
 
 The backend injects escaped lecture JSON into that tag, adds relative `audio/` and `photos/` files, and includes `manifest.json` for tools. The reader must not fetch `manifest.json`. Until those files exist, `GET /v1/lectures/{id}/export` returns `409` `offline_reader_not_configured`.
 
+## Optional sign-in
+
+Sign-in is optional and off until `LECTIO_AUTH_GOOGLE=1` is set together with `SUPABASE_URL` and `SUPABASE_SERVICE_KEY`. Joining a class by link or QR code never needs it. Signing in adds three things: getting classes, roles and progress back on a new phone, a limit on how many phones share an account, and the proof of identity that owner and editor roles need.
+
+| Variable | Default | Meaning |
+| --- | --- | --- |
+| `LECTIO_AUTH_GOOGLE` | `0` | Switch Google sign-in on. |
+| `LECTIO_ROLE_SIGNIN` | `grace` | `off`, `grace` (existing owners and editors keep the role for the grace period) or `on`. |
+| `LECTIO_ROLE_GRACE_DAYS` | `30` | Length of the grace period. |
+| `LECTIO_MAX_DEVICES` | `3` | Devices per account. |
+| `LECTIO_JOIN_RATE_IP`, `LECTIO_JOIN_RATE_CLASS`, `LECTIO_ACCOUNT_RATE_IP`, `LECTIO_RATE_WINDOW_SEC` | `40`, `120`, `30`, `600` | Attempts allowed in the window. |
+| `LECTIO_PROXY_HOPS` | `1` | Trusted proxies in front of the service (Render adds one). |
+
+Dashboard steps (done by a person, not by the service):
+
+1. In Google Cloud Console, create an OAuth client of type Web application. Add `https://<project-ref>.supabase.co/auth/v1/callback` as an authorised redirect URI.
+2. In the Supabase dashboard, open Authentication, Sign In / Providers, enable Google and paste the client ID and secret.
+3. In Authentication, URL Configuration, set the Site URL to the website address and add each website address you use (Render, Vercel, local) to the redirect URLs.
+4. On the API host, set `LECTIO_AUTH_GOOGLE=1`. Phone one-time codes are planned and need an SMS provider that may cost money, so they are not built.
+
+## Recordings kept per lesson
+
+There is no fixed number of recordings. After a pick is published, the clearest `LECTIO_KEEP_RECORDINGS` (default 3) are kept and the others are removed from storage after `LECTIO_RECORDING_GRACE_MIN` minutes (default 1440). Per lesson, `LECTIO_LECTURE_STORAGE_BYTES` (600 MB), `LECTIO_LECTURE_UPLOAD_RATE` per `LECTIO_LECTURE_UPLOAD_WINDOW_SEC`, `LECTIO_LECTURE_OPEN_UPLOADS` and `LECTIO_MEMBER_OPEN_UPLOADS` guard storage. The Supabase free plan holds 1 GB of files in total, so keep these low.
+
 ## Deletion and retention
 
 `DELETE` removes the lecture or class from this app's database and media folder only. Retention at an AI provider or a future host has not been verified. Do not claim deletion everywhere.

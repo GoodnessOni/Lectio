@@ -6,13 +6,26 @@ Lectio is under active development.
 
 ## Why it is useful
 
-When several students record the same lecture, transcribing every copy costs time and money, and the class can end up with different notes. Lectio groups those recordings into one lecture, ranks them, and transcribes a single chosen recording. The class then shares one set of notes and practice questions, with links back to moments in the recording, and can download a study pack to use without a network.
+When several students record the same lecture, transcribing every copy costs time and money, and the class can end up with different notes. Lectio groups those recordings into one lecture, compares them, and transcribes a single chosen recording. Anyone in the class can add a recording; Lectio keeps the clearest few and removes the rest to save space. The class then shares one set of notes and practice questions, with links back to moments in the recording, and can download a study pack to use without a network.
 
 ## Current status
 
 You can run the Lectio API locally from `backend/`. It can create a class, accept an invite, store recordings and board photos, rank recordings, transcribe the chosen file once, generate notes and questions that cite real transcript segments, and package an offline export when the offline reader files are present.
 
 The student website source lives in `web/`. It is a static site: serve that folder and point it at the API. Editors and the owner invite classmates by link, WhatsApp message or QR code. Board photos are placed on the lesson timeline from when they were taken, and a graph typed in from the board gets a written description and a sound that is saved in the offline study pack. A QR code library (MIT licence) is included under `web/src/vendor/`. The website can be installed from the browser and opens offline (its own files only, never class data). An installed copy opens straight into the app (its saved class, or the join and create screen), never on the introduction page: the manifest start address is `/?source=pwa`, and a page running in standalone display mode does the same for copies installed earlier. A normal browser visit still shows the introduction page, and Try on web leads into the app. After changing any file the app keeps for offline use, run `node web/scripts/stamp-sw.mjs`. Run the website's unit tests with `node --test web/tests/share.test.mjs web/tests/pwa.test.mjs`. This repository is not itself a hosted production service.
+
+## Planned
+
+These are not built yet.
+
+- Timetable import and export (milestone 12): enter a timetable as structured entries, import it from a CSV file, and export it as ICS, PDF or CSV.
+- Phone one-time code sign-in, and the lecturer, admin and Premium roles.
+- AI graph from a board photo or from a spoken description in the recording (for example a demand curve shifting versus a movement along it): a clean redrawn graph image added to the notes beside the original photo, linked to the audio moment, and fed into GraphSense.
+- AI-enhanced copy of an unclear board photo, shown next to the untouched original and clearly labelled as enhanced.
+- A first-run tour inside the app, after the design is final.
+- A short how-to-use video.
+
+The AI items depend on which AI provider is chosen.
 
 ## Getting started
 

@@ -1,5 +1,22 @@
 # Lectio backend changelog
 
+## 2026-11-30 (Africa/Lagos) - recordings without a cap
+
+- Anyone in a class can add a recording to a lesson. The limit of 3 recordings (`LECTIO_MAX_RECORDINGS`, `recording_limit`) is removed.
+- After a pick is published, Lectio keeps the clearest `LECTIO_KEEP_RECORDINGS` (default 3) and removes the rest from storage once `LECTIO_RECORDING_GRACE_MIN` (default 1440) minutes have passed, so a student can still choose another recording. The published recording, a recording waiting for editor review and one a running job uses are never removed. The sweep runs when a lesson is opened and when the service starts. A removed recording leaves only its record.
+- Storage guards per lesson: `LECTIO_LECTURE_STORAGE_BYTES` (600 MB), `LECTIO_LECTURE_UPLOAD_RATE` per `LECTIO_LECTURE_UPLOAD_WINDOW_SEC` (12 per hour), `LECTIO_LECTURE_OPEN_UPLOADS` (4) and `LECTIO_MEMBER_OPEN_UPLOADS` (2) unfinished chunked uploads. New error codes `lecture_storage_full` and `rate_limited` (with `Retry-After`).
+- Recordings show `contribution`, and lessons show `retiredRecordings`. Schema version 10. New tests in `tests/test_retention.py`.
+
+## 2026-11-30 (Africa/Lagos) - optional sign-in (M11)
+
+- Google sign-in through Supabase Auth, switched on with `LECTIO_AUTH_GOOGLE=1` (needs `SUPABASE_URL` and `SUPABASE_SERVICE_KEY`). Without it nothing changes. The web page sends the short-lived Supabase access token once; the service asks Supabase who it belongs to and forgets it. Everything after uses member tokens Lectio issues.
+- Accounts, devices, per-device member tokens and saved progress (schema version 9). Signing in on a new phone restores memberships, roles and progress. A device's own member is merged into the account's member of the same class, so there are no duplicates.
+- Owners and editors are tied to an account (`LECTIO_ROLE_SIGNIN`: `grace` by default, `on`, or `off`; `LECTIO_ROLE_GRACE_DAYS` default 30). Existing owners and editors are not locked out: in grace mode they keep the role for the grace period, and after it they act as members, losing no content, until they sign in.
+- Abuse limits: at most `LECTIO_MAX_DEVICES` (3) devices per account, joins limited per address (`LECTIO_JOIN_RATE_IP`) and per class (`LECTIO_JOIN_RATE_CLASS`), account calls limited per address (`LECTIO_ACCOUNT_RATE_IP`), counted over `LECTIO_RATE_WINDOW_SEC`. `LECTIO_PROXY_HOPS` says how many trusted proxies sit in front of the service. The counters live in the memory of one process.
+- Roles are never granted by a link. The class invitation alone is a member.
+- Planned: phone one-time codes, the lecturer, admin and Premium roles.
+- New tests in `tests/test_accounts.py`.
+
 ## 2026-11-30 (Africa/Lagos) - Class > Courses
 
 - A class is a student group with a name (`name`, with optional `level`, `department`, `session`). Create Class no longer asks for a course code. A class starts with no courses.
