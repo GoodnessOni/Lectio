@@ -1862,3 +1862,20 @@ select.input { appearance: auto; }
 .photo-edit-form { display: grid; gap: 12px; margin: 8px 0 4px; padding: 14px; border: 1px solid var(--line-strong); border-radius: 10px; background: var(--white); max-width: 520px; }
 .timeline-unplaced { margin: 30px 0 0; padding: 18px 20px; border: 1px dashed var(--gold-deep); border-radius: 10px; background: #fffaf0; }
 .timeline-unplaced h2 { margin: 0 0 6px; font-size: 22px; }
+
+/* Share with classmates: link, WhatsApp and QR code. */
+.rail-share { display: block; width: calc(100% - 24px); margin: 14px 12px 0; min-height: var(--tap); padding: 8px 12px; border: 1px solid var(--gold-deep); border-radius: 8px; background: transparent; color: var(--gold-deep); font: inherit; font-weight: 700; font-size: var(--fs-sm); cursor: pointer; text-align: center; }
+.rail-share:hover { background: #fbf1d4; }
+.share-modal { display: grid; gap: 18px; }
+.share-warning { margin: 0; padding: 12px 14px; border-left: 4px solid var(--gold-deep); background: #fbf1d4; color: #3d2a00; font-size: var(--fs-sm); line-height: 1.5; }
+.share-scope { margin: 0; padding: 0; border: 0; display: grid; gap: 6px; }
+.share-radio { display: flex; align-items: center; gap: 10px; min-height: var(--tap); font-size: var(--fs-base); cursor: pointer; }
+.share-radio input { width: 22px; height: 22px; accent-color: var(--gold-deep); flex: 0 0 auto; }
+.share-actions { display: flex; flex-wrap: wrap; gap: 10px; }
+.share-actions .button { text-decoration: none; display: inline-flex; align-items: center; justify-content: center; }
+.share-qr { display: flex; flex-wrap: wrap; align-items: center; gap: 18px; padding: 16px; border: 1px solid var(--line-strong); border-radius: 10px; background: var(--white); }
+.share-qr-code { flex: 0 0 auto; width: 220px; height: 220px; background: #fff; border: 1px solid var(--line); line-height: 0; }
+.share-qr-code svg { width: 100%; height: 100%; display: block; }
+.share-qr-copy { flex: 1 1 200px; display: grid; gap: 12px; font-size: var(--fs-sm); line-height: 1.55; }
+.share-qr-copy p { margin: 0; }
+@media (max-width: 420px) { .share-qr-code { width: 100%; max-width: 260px; height: auto; aspect-ratio: 1; } .share-actions .button { width: 100%; } }

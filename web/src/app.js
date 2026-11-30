@@ -1,3 +1,4 @@
+import { inviteUrl, shareMessage, whatsappUrl, parseInvite, qrSvg, qrPngBlob } from './share.js';
 const $ = (selector, root = document) => root.querySelector(selector);
 const $$ = (selector, root = document) => [...root.querySelectorAll(selector)];
 const STORE = {
@@ -21,6 +22,8 @@ const state = {
   review: null,
   flags: [],
   photoTried: new Set(),
+  shareScope: 'class',
+  pendingLessonId: '',
   startedAtByFile: new WeakMap(),
   flagTarget: null,
   newerRevision: 0,
@@ -299,6 +302,7 @@ function renderWorkspaceShell(content) {
       <nav class="rail-nav" aria-label="Course navigation">
         ${nav.map(([view,label]) => `<button class="${state.view === view ? 'active' : ''}" data-action="view" data-view="${view}" ${state.view === view ? 'aria-current="page"' : ''}>${label}</button>`).join('')}
       </nav>
+      ${canPublish() && isApiMode() ? '<button class="rail-share" type="button" data-action="share-open">Share with classmates</button>' : ''}
       <div class="rail-bottom"><div class="rail-access"><b>${isApiMode() ? 'Class connected' : 'Connection unavailable'}</b>${isApiMode() ? 'Your access to this class is saved on this device.' : 'Reconnect the shared Lectio service before recording or uploading.'}</div><button class="rail-setup-link" data-action="view" data-view="settings">Connection details</button></div>
     </div>
     <section class="workspace-main">${renderUpdateBanner()}${content}</section>
@@ -380,7 +384,7 @@ function renderOverview() {
     </section>`;
   }).join('');
   const invite = canPublish()
-    ? `<span class="note-heading">Class invitation</span><p>Share the invitation with classmates. They join as members and can record and study straight away. You can give a classmate the editor role later.</p><button class="inline-link" data-action="copy-invite">Copy class invitation</button>`
+    ? `<span class="note-heading">Class invitation</span><p>Send the invitation by WhatsApp, copy the link, or show a QR code. They join as members and can record and study straight away. You can give a classmate the editor role later.</p><button class="button button-gold button-small" type="button" data-action="share-open">Share with classmates</button>`
     : `<span class="note-heading">Bringing in classmates</span><p>Ask an editor or the owner for the class invitation.</p>`;
   return `${renderWorkspaceHeader(esc(state.classInfo?.title || 'Class home'), sub, actions)}
     <div class="overview-grid">
@@ -988,6 +992,10 @@ function showModal(kind) {
       ? `<label><span class="field-label">Subject</span><select class="input" id="lecture-subject">${state.subjects.map((subject) => `<option value="${esc(subject.id)}" ${subject.id === wanted ? 'selected' : ''}>${esc(subject.code)}${subject.title ? ` ${esc(subject.title)}` : ''}</option>`).join('')}</select></label>`
       : '';
     body.innerHTML = `<form class="modal-form" id="lecture-form"><label><span class="field-label">Lesson title</span><input class="input" id="lecture-title" required placeholder="Enter the lesson title" maxlength="120"/></label>${picker}<label><span class="field-label">Lecture date</span><input class="input" id="lecture-date" type="date" required value="${new Date().toISOString().slice(0,10)}"/></label><button class="button button-gold" type="submit">Create lesson <span>↗</span></button></form><p class="modal-foot">Anyone in the class can add a lesson. Same-lesson recordings are grouped manually. Lectio will not guess duplicates or merge lectures.</p>`;
+  } else if (kind === 'share') {
+    title.textContent = 'Share with classmates';
+    eyebrow.textContent = 'INVITE';
+    body.innerHTML = renderShareBody();
   } else if (kind === 'flag') {
     title.textContent = 'Flag this note';
     eyebrow.textContent = 'TELL AN EDITOR';
@@ -1051,7 +1059,9 @@ async function createClass(form) {
   } catch (error) { showInlineError(error.message); }
 }
 async function joinClass() {
-  const token = $('#join-token').value.trim();
+  const pasted = parseInvite($('#join-token').value);
+  const token = pasted.token;
+  if (pasted.lessonId) state.pendingLessonId = pasted.lessonId;
   const displayName = $('#join-name').value.trim();
   if (!token || !displayName) return;
   state.memberName = displayName;
@@ -1081,11 +1091,19 @@ async function joinClass() {
     closeModal();
     history.replaceState(null, '', location.pathname + location.search);
     setView('workspace');
+    await openPendingLesson();
     toast(state.role === 'member' ? 'Your class is open. You joined as a member.' : `Your class is open. You are the ${ROLE_LABELS[state.role].toLowerCase()}.`);
   } catch (error) { showInlineError(error.message); }
 }
+// A lesson link opens that lesson once the person is in the class. An unknown lesson is ignored.
+async function openPendingLesson() {
+  const id = state.pendingLessonId; state.pendingLessonId = '';
+  if (!id || !(state.remoteLectures || []).some((item) => item.id === id)) return;
+  try { await openLessonById(id); } catch { /* stay on the class home */ }
+  history.replaceState(null, '', location.pathname + location.search);
+}
 async function restoreSavedClass() {
-  if (!isApiMode() || initialToken || (!state.token && !state.memberToken)) return;
+  if (!isApiMode() || (initialToken && !alreadyInClass) || (!state.token && !state.memberToken)) return;
   try {
     let classId = localStorage.getItem(STORE.classId) || '';
     if (!state.memberToken && state.token && state.memberName) {
@@ -1120,6 +1138,7 @@ async function restoreSavedClass() {
     state.selectedRecordingId = state.lecture?.selection?.recordingId || null;
     state.view = 'workspace';
     render();
+    await openPendingLesson();
   } catch (error) {
     if (error.status === 401) {
       state.token = '';
@@ -1664,6 +1683,91 @@ async function copyInvite() {
     if (!copied) toast('Invite link is ready to copy from the prompt.');
   }
 }
+// ---- Sharing: link, WhatsApp and QR code ----
+function shareTarget() {
+  const inLesson = ['notes','capture','quiz','offline','review'].includes(state.view) && state.lecture;
+  return { lesson: inLesson ? state.lecture : null };
+}
+function shareToken() {
+  return state.classInfo?.inviteToken || (canPublish() ? state.token : '');
+}
+function currentShare() {
+  const { lesson } = shareTarget();
+  const useLesson = lesson && state.shareScope === 'lesson';
+  const url = inviteUrl(`${location.origin}${location.pathname}`, shareToken(), useLesson ? lesson.id : '');
+  const message = shareMessage({ classTitle: state.classInfo?.title || 'my class', lessonTitle: useLesson ? lesson.title : '', url });
+  return { url, message, lesson, useLesson };
+}
+function renderShareBody() {
+  const { url, message, lesson, useLesson } = currentShare();
+  const scope = lesson ? `<fieldset class="share-scope"><legend class="field-label">What should the link open?</legend>
+      <label class="share-radio"><input type="radio" name="share-scope" value="class" ${useLesson ? '' : 'checked'} /><span>The class home</span></label>
+      <label class="share-radio"><input type="radio" name="share-scope" value="lesson" ${useLesson ? 'checked' : ''} /><span>This lesson: ${esc(lesson.title)}</span></label></fieldset>` : '';
+  return `<div class="share-modal">
+    <p class="share-warning" role="note"><strong>Anyone who opens this link can join ${esc(state.classInfo?.title || 'the class')} as a member.</strong> Share it only with your class.</p>
+    ${scope}
+    <label><span class="field-label">Invitation link</span><input class="input" id="share-link" readonly value="${esc(url)}" /></label>
+    <div class="share-actions">
+      <a class="button button-gold" id="share-whatsapp" href="${esc(whatsappUrl(message))}" target="_blank" rel="noopener noreferrer">Share on WhatsApp<span class="sr-only"> (opens WhatsApp in a new tab)</span></a>
+      ${navigator.share ? '<button class="button button-quiet" type="button" data-action="share-native">Share another way</button>' : ''}
+      <button class="button button-quiet" type="button" data-action="share-copy">Copy link</button>
+    </div>
+    <div class="share-qr">
+      <div class="share-qr-code" role="img" aria-label="QR code for the invitation link. Point a phone camera at it to open the invitation.">${qrSvg(url, 220)}</div>
+      <div class="share-qr-copy">
+        <p><strong>Scan to join.</strong> Show this code on a screen or print it. Classmates point their phone camera at it and tap the link that appears.</p>
+        <button class="button button-quiet button-small" type="button" data-action="share-qr-download">Download the QR code (PNG)</button>
+      </div>
+    </div>
+    <p class="modal-foot">The invitation sits after the # in the address, and a browser does not send that part to the website. Changing or cancelling an invitation is planned.</p>
+    <p class="microcopy" id="share-status" role="status" aria-live="polite"></p>
+  </div>`;
+}
+function openShare() {
+  if (!isApiMode()) return toast('Open your connected class before sharing an invitation.');
+  if (!shareToken()) return toast('Ask an editor or the owner of this class for the invitation.');
+  state.shareScope = shareTarget().lesson ? 'lesson' : 'class';
+  showModal('share');
+}
+function setShareStatus(message) { const node = $('#share-status'); if (node) node.textContent = message; }
+async function shareCopy() {
+  const { url } = currentShare();
+  try {
+    if (!navigator.clipboard?.writeText) throw new Error('unavailable');
+    await navigator.clipboard.writeText(url);
+    setShareStatus('Link copied.');
+  } catch {
+    const field = $('#share-link'); field?.focus(); field?.select();
+    setShareStatus('Press Ctrl+C or long-press to copy the selected link.');
+  }
+}
+async function shareNative() {
+  const { message, url } = currentShare();
+  try { await navigator.share({ title: 'Join my class on Lectio', text: message.replace(url, '').trim(), url }); }
+  catch (error) { if (error?.name !== 'AbortError') setShareStatus('Sharing was not possible here. Use Copy link instead.'); }
+}
+async function shareQrDownload() {
+  try {
+    const { url } = currentShare();
+    const blob = await qrPngBlob(url, 1024);
+    const link = document.createElement('a');
+    link.href = URL.createObjectURL(blob);
+    link.download = 'lectio-invitation-qr.png';
+    document.body.append(link); link.click(); link.remove();
+    setTimeout(() => URL.revokeObjectURL(link.href), 4000);
+    setShareStatus('QR code saved as lectio-invitation-qr.png.');
+  } catch (error) { setShareStatus(error.message); }
+}
+async function openLessonById(id) {
+  const fresh = await apiRequest(`/v1/lectures/${encodeURIComponent(id)}`);
+  if (state.lecture?.id !== fresh.lecture.id) releaseMediaUrls();
+  state.lecture = fresh.lecture;
+  state.selectedRecordingId = state.lecture.selection?.recordingId || null;
+  state.answers = {};
+  state.newerRevision = 0;
+  await loadFlags();
+  setView(state.lecture.status === 'ready' ? 'notes' : 'capture');
+}
 function leaveClass() {
   releaseMediaUrls();
   state.token = '';
@@ -1928,6 +2032,10 @@ document.addEventListener('click', async (event) => {
       else { state.newerRevision = 0; await loadFlags(); setView(state.lecture?.status === 'ready' ? 'notes' : 'capture'); }
     }
     else if (action === 'copy-invite') copyInvite();
+    else if (action === 'share-open') openShare();
+    else if (action === 'share-copy') await shareCopy();
+    else if (action === 'share-native') await shareNative();
+    else if (action === 'share-qr-download') await shareQrDownload();
     else if (action === 'refresh-lecture') await refreshLectureStatus();
     else if (action === 'record-start') startRecording();
     else if (action === 'record-stop') stopRecording();
@@ -1964,6 +2072,12 @@ document.addEventListener('change', async (event) => {
     catch (error) { toast(error.message); }
     event.target.value = '';
   }
+  if (event.target.name === 'share-scope') {
+    state.shareScope = event.target.value;
+    $('#modal-body').innerHTML = renderShareBody();
+    $(`input[name="share-scope"][value="${state.shareScope}"]`)?.focus();
+    return;
+  }
   if (event.target.id === 'photo-upload') {
     const files = [...(event.target.files || [])]; if (!files.length) return;
     if (!$('#consent-check')?.checked) {
@@ -1990,8 +2104,12 @@ document.addEventListener('change', async (event) => {
 });
 
 // A shared invite fragment pre-fills the join form. It never exposes the token to a server URL.
-const initialToken = new URLSearchParams(location.hash.slice(1)).get('token');
-if (initialToken) {
+const initialParams = new URLSearchParams(location.hash.slice(1));
+const initialToken = initialParams.get('token');
+state.pendingLessonId = initialParams.get('lesson') || '';
+// Someone who is already in this class does not need to join again.
+const alreadyInClass = Boolean(initialToken && state.memberToken && state.token === initialToken);
+if (initialToken && !alreadyInClass) {
   showModal('join');
   const input = $('#join-token'); if (input) input.value = initialToken;
 }
@@ -2012,4 +2130,4 @@ if (!matchMedia('(prefers-reduced-motion: reduce)').matches) {
 render();
 startVersionWatch();
 initHeroVideoCarousel();
-if (!initialToken) restoreSavedClass();
+if (!initialToken || alreadyInClass) restoreSavedClass();
