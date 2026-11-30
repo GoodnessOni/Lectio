@@ -55,3 +55,17 @@ test('the QR drawing has a quiet border and a white background', () => {
   assert.ok(svg.includes('fill="#ffffff"') && svg.includes('fill="#000000"'));
   assert.ok(svg.includes('aria-hidden="true"'));
 });
+
+import { readFileSync as _read } from 'node:fs';
+test('the new lesson screen is a guided stepper without developer wording', () => {
+  const src = _read(new URL('../src/app.js', import.meta.url), 'utf8');
+  const start = src.indexOf('function renderCapture');
+  assert.ok(start > 0);
+  const body = src;
+  for (const word of ['secure browser context', 'Moment in the lecture', 'Prepare notes for review']) {
+    assert.ok(!body.includes(word), `${word} should not be shown`);
+  }
+  for (const word of ['Record or upload', 'Board photos', 'Add a graph', 'Get your notes', 'Add a recording first']) {
+    assert.ok(body.includes(word), `${word} should be shown`);
+  }
+});

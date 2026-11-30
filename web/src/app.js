@@ -9,12 +9,15 @@ const STORE = {
   name: 'lectio.displayName',
   memberToken: 'lectio.memberToken',
 };
+function consentGiven() { try { return sessionStorage.getItem('lectio.consent') === '1'; } catch { return false; } }
+function setConsent(on) { try { if (on) sessionStorage.setItem('lectio.consent', '1'); else sessionStorage.removeItem('lectio.consent'); } catch { /* private mode */ } }
 const APP_LAUNCH = launchedAsApp();
 // Where "home" goes: an installed app never shows the introduction page, it shows the app's own start screen.
 const HOME_VIEW = APP_LAUNCH ? 'welcome' : 'landing';
 const state = {
   view: HOME_VIEW,
   opening: false,
+  consentNeeded: false,
   lecture: null,
   classInfo: null,
   memberName: localStorage.getItem(STORE.name) || '',
@@ -282,7 +285,7 @@ function render() {
 
   workspace.innerHTML = state.view === 'welcome' ? renderWelcome() : renderWorkspaceShell(renderViewContent());
   state.audioElement = $('#lecture-audio');
-  if (state.view === 'notes') ensurePhotoImages();
+  if (state.view === 'notes' || state.view === 'capture') ensurePhotoImages();
 
   const nextPlayer = state.audioElement;
   if (nextPlayer && previousPlayback) {
@@ -337,7 +340,7 @@ function renderWorkspaceShell(content) {
         ${nav.map(([view,label]) => `<button class="${state.view === view ? 'active' : ''}" data-action="view" data-view="${view}" ${state.view === view ? 'aria-current="page"' : ''}>${label}</button>`).join('')}
       </nav>
       ${canPublish() && isApiMode() ? '<button class="rail-share" type="button" data-action="share-open">Share with classmates</button>' : ''}
-      <div class="rail-bottom"><div class="rail-access"><b>${isApiMode() ? 'Class connected' : 'Connection unavailable'}</b>${isApiMode() ? 'Your access to this class is saved on this device.' : 'Reconnect the shared Lectio service before recording or uploading.'}</div><button class="rail-setup-link" data-action="view" data-view="settings">Connection details</button></div>
+      <div class="rail-bottom"><div class="rail-access"><b>${isApiMode() ? 'Class connected' : 'Connection unavailable'}</b>${isApiMode() ? 'Your access to this class is saved on this device.' : 'Reconnect the shared Lectio service before recording or uploading.'}</div><button class="rail-setup-link" data-action="view" data-view="settings">Advanced</button></div>
     </div>
     <section class="workspace-main">${renderUpdateBanner()}${content}</section>
     ${renderAudioDock()}
@@ -803,61 +806,113 @@ async function loadRecordingPreview(recordingId) {
   player.src = objectUrl;
   holder.replaceChildren(player);
 }
+// The add-to-lesson screen is a short guided path: record or upload, add board photos, add a graph,
+// then get the notes. Each step has one line of help; the detail sits behind "Learn more".
+function stepHead(number, title, done, doneText) {
+  return `<div class="step-head"><span class="step-num ${done ? 'done' : ''}" aria-hidden="true">${done ? '✓' : number}</span><div><h2 class="step-title" id="step-${number}-title"><span class="sr-only">Step ${number}. </span>${title}</h2>${done ? `<p class="step-done">${esc(doneText)}</p>` : ''}</div></div>`;
+}
+function learnMore(text) {
+  return `<details class="learn-more"><summary>Learn more</summary><p>${text}</p></details>`;
+}
+function formatClock(seconds) {
+  const total = Math.max(0, Math.floor(seconds));
+  return `${Math.floor(total / 60)}:${String(total % 60).padStart(2, '0')}`;
+}
+function renderRecordingSimple(recording) {
+  const length = recording.durationSec ? `Length ${formatClock(recording.durationSec)}. ` : '';
+  const previewUrl = state.mediaUrls?.get(`recording:${recording.id}`);
+  const preview = recording.audioAssetId
+    ? (previewUrl
+      ? `<audio class="recording-audio-preview" controls preload="metadata" src="${esc(previewUrl)}" aria-label="Listen to ${esc(recording.fileName)}"></audio>`
+      : `<button class="button button-quiet button-small" type="button" data-action="recording-listen" data-recording-id="${esc(recording.id)}">Listen</button>`)
+    : '';
+  return `<li class="recording-simple"><div><strong>${esc(recording.fileName)}</strong><small>${length}Added by ${esc(recording.uploadedBy || 'a classmate')}</small></div><div class="recording-preview" data-recording-preview="${esc(recording.id)}">${preview}</div></li>`;
+}
+function captureBlocker({ recordings, busy, canContribute }) {
+  if (!canContribute) return 'Lectio cannot reach your class right now';
+  if (state.recording) return 'Stop the recording first';
+  if (busy) return 'Lectio is working on it';
+  if (!recordings.length) return 'Add a recording first';
+  return '';
+}
 function renderCapture() {
   const recordings = allRecordings();
   const photos = allPhotos();
+  const graphs = state.lecture.graphs || [];
   const busy = ['queued','running'].includes(state.lecture.job?.status);
   const recordAvailable = canRecord();
   const canContribute = isApiMode();
-  const accessNotice = !canContribute ? `<div class="service-notice access-notice" role="status"><strong>The class service is not connected.</strong><p>Recording and upload are unavailable. Files selected here would not reach classmates, so Lectio has disabled those actions.</p><button class="inline-link" data-action="view" data-view="settings">Open connection details</button></div>` : '';
+  const full = recordings.length >= 3;
   const currentError = state.lecture.error || state.lecture.job?.error || null;
-  const errorHtml = currentError ? (currentError.code === 'backend_not_configured' ? `<div class="service-notice" role="alert"><strong>Recording cannot be processed yet.</strong><p>${esc(currentError.message)}</p><button class="inline-link" data-action="view" data-view="settings">Open connection details</button></div>` : currentError.code === 'connection_lost' ? `<div class="warning-line" role="alert"><strong>Connection interrupted.</strong><p>${esc(currentError.message)} The latest published notes have not been changed. Reconnect, then check the lecture status.</p><button class="inline-link" data-action="refresh-lecture">Check lecture status</button></div>` : `<div class="error-line" role="alert"><strong>Lectio couldn't complete that step.</strong><p>${esc(currentError.message || 'Please check the connection and try again.')}</p>${currentError.retryable ? ' <button class="inline-link" data-action="process">Try again</button>' : ''}</div>`) : '';
-  return `${renderWorkspaceHeader('Record and compare', `${esc(state.lecture.title)}. ${formatDate(state.lecture.lectureDate)}`, `<span class="status-label ${statusClass(state.lecture.status)}">${esc(statusText())}</span>`)}
-    ${accessNotice}
-    <div class="section-title"><div><h2>Contribute to this lesson</h2><p>Up to 3 audio recordings per lesson, each up to 150 MB. That holds a full lecture of several hours. Long files upload in parts and can resume if your connection drops.</p></div></div>
-    <div class="capture-layout">
-      <div class="form-stack">
-        <label class="consent-check"><input id="consent-check" type="checkbox" ${canContribute ? '' : 'disabled'} /><span>I have permission to share this recording and any clearly identifiable people or board photos with this class. <span class="required-note">Required before sharing.</span></span></label><p class="microcopy consent-legal-note">This reminder does not replace legal clearance. Follow your institution’s recording, privacy and consent rules.</p>
-        <div>
-          <span class="field-label">Audio recording</span>
-          <div class="record-row">
-            <button class="record-button" id="record-start" data-action="record-start" ${(!canContribute || !recordAvailable || busy || recordings.length >= 3) ? 'disabled' : 'disabled'}>● <span>${state.recording ? 'Recording...' : 'Record in browser'}</span></button>
-            <button class="button button-quiet button-small" id="record-stop" data-action="record-stop" ${state.recording ? '' : 'disabled'}>Stop recording</button>
-            <label class="upload-button" id="audio-upload-label">Upload audio <input id="audio-upload" type="file" accept=".m4a,.mp4,.mp3,.wav,.webm,.ogg,.oga,audio/mp4,audio/mpeg,audio/wav,audio/webm,audio/ogg" ${(!canContribute || busy || recordings.length >= 3) ? 'disabled' : 'disabled'}/></label>
-          </div>
-          <p class="microcopy" style="margin-top:9px">${!canContribute ? 'Join a class with an active Lectio connection to record or upload a lecture.' : recordAvailable ? 'Microphone recording is available in this secure browser context.' : 'Browser recording is unavailable here. Use Upload instead. Recording needs HTTPS or localhost, microphone permission and a supported MediaRecorder format.'}</p>
-          <span class="recording-indicator ${state.recording ? 'active' : ''}" id="record-indicator">Recording in progress</span>
-          <p class="microcopy upload-status" id="upload-status" role="status">${esc(state.uploadStatus || '')}</p>
-          <div id="capture-message" style="margin-top:12px">${errorHtml}</div>
-        </div>
-        <div>
-          <span class="field-label">Optional board photo</span>
-          <div class="form-row">
-            <label><span class="field-label">Moment in the lecture (optional)</span><input class="input" id="photo-time" placeholder="Leave empty to place it automatically" ${canContribute ? '' : 'disabled'} /></label>
-            <label><span class="field-label">Caption</span><input class="input" id="photo-caption" placeholder="Equation or diagram" ${canContribute ? '' : 'disabled'} /></label>
-          </div>
-          <label class="upload-button" style="margin-top:12px;display:inline-flex">Choose photos <input id="photo-upload" type="file" multiple accept="image/jpeg,image/png,image/webp" disabled /></label>
-          <p class="microcopy" style="margin-top:8px">JPEG, PNG or WebP, up to 20 MB each. Lectio places a photo from when it was taken, using a recording made on a phone or in this app. If it cannot tell, it leaves the photo unplaced and asks you for the moment. It never guesses. A photo sent through a messaging app often loses its time, so type the moment for those.</p>
-        </div>
-        <div>
-          <span class="field-label">Optional graph</span>
-          <div class="record-row"><button class="button button-quiet button-small graph-button" type="button" data-action="graph-add" ${canContribute ? '' : 'disabled'}>Add a graph</button>${(state.lecture.graphs || []).length ? `<span class="microcopy">${(state.lecture.graphs || []).length} added. They appear on the lecture timeline.</span>` : ''}</div>
-          <p class="microcopy" style="margin-top:8px">Type or paste the numbers of a graph from the board. Lectio writes a description of its shape and makes a short sound where a higher pitch means a higher value. Reading a graph straight from a photo is planned.</p>
-        </div>
-        <div>
-          <span class="field-label">Processing</span>
-          ${canPublish()
-            ? `<div class="record-row"><button class="button button-gold button-small" data-action="process" ${recordings.length === 0 || busy || !canContribute ? 'disabled' : ''}>${state.lecture.revision > 0 ? 'Prepare a new version for review' : 'Prepare notes for review'}</button><button class="button button-quiet button-small" data-action="view" data-view="settings">Connection details</button></div>
-          <p class="microcopy" style="margin-top:9px">Lectio compares the recordings and transcribes one selected file. The comparison is a guide, not a guarantee. Listen and choose another file when it sounds clearer. Nothing reaches the class until you review and publish it.</p>${state.lecture.review?.available ? `<div class="role-note" role="note"><strong>A draft is waiting for your review.</strong><p>${state.lecture.review.markerCount} unclear ${state.lecture.review.markerCount === 1 ? 'passage' : 'passages'}. The class still sees the last published notes.</p><button class="button button-gold button-small" data-action="view" data-view="review">Open the review</button></div>` : ''}`
-            : `<div class="role-note" role="note"><strong>Editors publish the notes.</strong><p>You can record, upload and study here. When the recordings are ready, an editor or the owner of this class processes them, reviews the result and publishes the shared notes.${state.lecture.reviewPending ? ' An editor is reviewing a new version now.' : ''}</p></div>`}
-        </div>
-      </div>
-      <aside>
-        <div class="section-title"><div><h2>Recordings <span class="count-note">${recordings.length}/3</span></h2><p>Listen before accepting the suggested recording.</p></div></div>
-        <div class="recording-list">${recordings.map(renderRecordingItem).join('') || '<p class="microcopy">No recordings yet. Upload one to begin.</p>'}</div>
-        ${state.lecture.selection ? `<div class="warning-line" style="margin-top:18px">${esc(state.lecture.selection.explanation || 'The backend selected a recording using audio heuristics. Listen and override if needed.')}</div>` : ''}
-        ${photos.length ? `<div style="margin-top:30px"><span class="field-label">Board photos (${photos.length})</span>${photos.map((photo) => `<p class="microcopy">${esc(photo.fileName)}. ${photo.timestampSec == null ? 'Not placed yet' : formatTime(photo.timestampSec)}. ${esc(photo.caption || 'No caption')}</p>`).join('')}</div>` : ''}
-      </aside>
+  const errorHtml = currentError ? (currentError.code === 'backend_not_configured' ? `<div class="service-notice" role="alert"><strong>Your notes cannot be prepared yet.</strong><p>Lectio is not set up to do this at the moment. Please tell the person who looks after your Lectio site.</p></div>` : currentError.code === 'connection_lost' ? `<div class="warning-line" role="alert"><strong>The connection was interrupted.</strong><p>Your published notes have not changed. Check your internet, then see how it is going.</p><button class="inline-link" data-action="refresh-lecture">Check progress</button></div>` : `<div class="error-line" role="alert"><strong>That did not work.</strong><p>${esc(currentError.message || 'Check your internet connection and try again.')}</p>${currentError.retryable ? ' <button class="inline-link" data-action="process">Try again</button>' : ''}</div>`) : '';
+  const notConnected = !canContribute ? `<div class="service-notice access-notice" role="status"><strong>Lectio cannot reach your class right now.</strong><p>Check your internet connection. Recordings and photos cannot be added until it is back.</p></div>` : '';
+  const consentMissing = state.consentNeeded && !consentGiven();
+  const consent = `<div class="capture-consent ${consentMissing ? 'needs' : ''}"><label class="consent-check"><input id="consent-check" type="checkbox" ${consentGiven() ? 'checked' : ''} ${canContribute ? '' : 'disabled'} aria-describedby="consent-help" /><span>I have permission to share what I add with my class.</span></label>${consentMissing ? '<p class="consent-needed" role="alert">Tick this box first, then try again.</p>' : ''}<div id="consent-help">${learnMore('That covers recordings, and any people who can be recognised in a recording or a photo. This reminder does not replace legal clearance. Follow your institution’s recording, privacy and consent rules.')}</div></div>`;
+
+  // Step 1: record or upload
+  const recordControl = state.recording
+    ? `<button class="button button-big record-live" id="record-stop" type="button" data-action="record-stop"><span class="record-dot" aria-hidden="true"></span><span>Stop</span><span class="record-timer" id="record-timer">${formatClock((Date.now() - state.recordStartedAt) / 1000)}</span></button>`
+    : (recordAvailable
+      ? `<button class="button button-gold button-big" id="record-start" type="button" data-action="record-start" ${(!canContribute || busy || full) ? 'disabled' : ''}><span class="record-dot" aria-hidden="true"></span><span>Record</span></button>`
+      : '');
+  const uploadControl = state.recording ? '' : `<button class="button button-quiet button-big" id="audio-pick" type="button" data-action="pick-audio" ${(!canContribute || busy || full) ? 'disabled' : ''}>Upload a recording</button><input id="audio-upload" class="visually-hidden-input" type="file" tabindex="-1" aria-hidden="true" accept=".m4a,.mp4,.mp3,.wav,.webm,.ogg,.oga,audio/mp4,audio/mpeg,audio/wav,audio/webm,audio/ogg" />`;
+  const step1Help = state.recording
+    ? 'Recording. Keep this page open and your screen on until you press Stop.'
+    : (recordAvailable ? 'Record the lecture here, or upload a recording you already have.' : 'Recording is not available in this browser. Upload a recording you already have.');
+  const recordingList = recordings.length > 1
+    ? `<div class="recording-compare"><p class="step-sub">Your recordings (${recordings.length} of 3)</p>${learnMore('Lectio compares them and suggests the clearest one for your notes. The comparison is a guide, not a guarantee. Listen, and choose another if it sounds better.')}<div class="recording-list">${recordings.map(renderRecordingItem).join('')}</div>${state.lecture.selection ? `<div class="warning-line">${esc(state.lecture.selection.explanation || 'Lectio suggested a recording. Listen and choose another if needed.')}</div>` : ''}</div>`
+    : (recordings.length ? `<ul class="recording-simple-list">${recordings.map(renderRecordingSimple).join('')}</ul>` : '');
+  const step1 = `<section class="step" aria-labelledby="step-1-title">${stepHead(1, 'Record or upload', recordings.length > 0, `${recordings.length} ${recordings.length === 1 ? 'recording' : 'recordings'} added`)}
+    <p class="step-help" ${state.recording ? 'role="status"' : ''}>${step1Help}</p>
+    <div class="step-actions">${recordControl}${uploadControl}</div>
+    ${full ? '<p class="step-note">You have added the most recordings a lesson can have (3).</p>' : ''}
+    <p class="step-note upload-status" id="upload-status" role="status">${esc(state.uploadStatus || '')}</p>
+    ${learnMore('Each lesson can have up to 3 recordings, each up to 150 MB. That holds a full lecture of several hours. Long files upload in parts and carry on if your connection drops.')}
+    ${recordingList}
+  </section>`;
+
+  // Step 2: board photos
+  const thumbs = photos.map((photo) => {
+    const url = state.mediaUrls.get(photo.id) || photo.blobUrl || '';
+    const unplaced = photo.placement === 'unplaced' && photo.timestampSec == null;
+    const placed = photo.timestampSec != null ? `At ${formatClock(photo.timestampSec)}` : '';
+    const form = unplaced && canManagePhoto(photo) && isApiMode()
+      ? `<form class="photo-edit-form photo-when" data-photo="${esc(photo.id)}"><label><span class="field-label">How far into the lecture was this?</span><input class="input" id="photo-moment-${esc(photo.id)}" inputmode="numeric" autocomplete="off" placeholder="For example 12:40" aria-describedby="photo-when-help-${esc(photo.id)}" /></label><input type="hidden" id="photo-recaption-${esc(photo.id)}" value="${esc(photo.caption || '')}" /><p class="step-note" id="photo-when-help-${esc(photo.id)}">Minutes and seconds from the start of the recording.</p><button class="button button-gold button-small" type="submit">Save</button><p class="microcopy" id="photo-edit-status-${esc(photo.id)}" role="status" aria-live="polite"></p></form>`
+      : '';
+    return `<li class="capture-photo" id="timeline-photo-${esc(photo.id)}"><span class="photo-frame">${url ? `<img src="${esc(url)}" alt="${esc(photo.caption || photo.fileName)}" loading="lazy" />` : '<span class="timeline-photo-placeholder" aria-hidden="true"></span>'}</span><span class="photo-status ${unplaced ? 'needs' : ''}">${unplaced ? 'Needs a time' : esc(placed || 'Added')}</span>${form}</li>`;
+  }).join('');
+  const step2 = `<section class="step" aria-labelledby="step-2-title">${stepHead(2, 'Board photos <span class="optional-tag">optional</span>', photos.length > 0, `${photos.length} ${photos.length === 1 ? 'photo' : 'photos'} added`)}
+    <p class="step-help">Add photos of the board. Lectio puts each one at the right moment in the lecture.</p>
+    <div class="step-actions"><button class="button button-quiet button-big" id="photo-pick" type="button" data-action="pick-photos" ${canContribute ? '' : 'disabled'}>Add photos</button><input id="photo-upload" class="visually-hidden-input" type="file" multiple tabindex="-1" aria-hidden="true" accept="image/jpeg,image/png,image/webp" /></div>
+    ${learnMore('JPEG, PNG or WebP, up to 20 MB each. Lectio uses the time a photo was taken, together with a recording made on a phone or in this app. If it cannot tell, it asks you instead of guessing. A photo sent through a messaging app often loses its time, so you may be asked for it.')}
+    ${thumbs ? `<ul class="capture-photos">${thumbs}</ul>` : ''}
+  </section>`;
+
+  // Step 3: graph, collapsed
+  const step3 = `<section class="step step-collapsible" aria-labelledby="step-3-title"><details ${graphs.length ? 'open' : ''}><summary><span class="step-num ${graphs.length ? 'done' : ''}" aria-hidden="true">${graphs.length ? '✓' : 3}</span><span id="step-3-title"><span class="sr-only">Step 3. </span>Add a graph <span class="optional-tag">optional</span></span></summary>
+    <div class="step-body"><p class="step-help">Type in the numbers of a graph from the board. Lectio describes its shape and plays it as a sound.</p>
+    <div class="step-actions"><button class="button button-quiet button-big graph-button" type="button" data-action="graph-add" ${canContribute ? '' : 'disabled'}>Add a graph</button></div>
+    ${graphs.length ? `<p class="step-done">${graphs.length} ${graphs.length === 1 ? 'graph' : 'graphs'} added</p>` : ''}
+    ${learnMore('A higher sound means a higher value. Reading a graph straight from a photo is planned.')}</div></details></section>`;
+
+  // Step 4: get the notes
+  const blocker = captureBlocker({ recordings, busy, canContribute });
+  const label = state.lecture.revision > 0 ? 'Make new notes' : 'Get my notes';
+  const step4 = canPublish()
+    ? `<section class="step" aria-labelledby="step-4-title">${stepHead(4, 'Get your notes', false, '')}
+      <p class="step-help">Lectio turns the recording into notes. You check them before your class sees them.</p>
+      <div class="step-actions"><button class="button button-gold button-big" type="button" data-action="process" aria-describedby="process-reason" ${blocker ? 'disabled' : ''}>${label}</button></div>
+      <p class="step-reason ${blocker ? '' : 'ready'}" id="process-reason" role="status">${blocker ? esc(blocker) : 'Ready when you are.'}</p>
+      ${learnMore('Lectio compares your recordings and writes the notes from the clearest one. Nothing reaches the class until you review and publish it.')}
+      ${state.lecture.review?.available ? `<div class="role-note" role="note"><strong>Notes are waiting for your check.</strong><p>${state.lecture.review.markerCount} unclear ${state.lecture.review.markerCount === 1 ? 'passage' : 'passages'}. Your class still sees the last published notes.</p><button class="button button-gold button-small" data-action="view" data-view="review">Check the notes</button></div>` : ''}
+    </section>`
+    : `<section class="step" aria-labelledby="step-4-title">${stepHead(4, 'Your notes', false, '')}<p class="step-help">Thank you for adding to this lesson. An editor or the class owner makes the notes and shares them with everyone.${state.lecture.reviewPending ? ' They are checking a new version now.' : ''}</p></section>`;
+
+  return `${renderWorkspaceHeader('Add to this lesson', `${esc(state.lecture.title)}. ${formatDate(state.lecture.lectureDate)}`, `<span class="status-label ${statusClass(state.lecture.status)}">${esc(statusText())}</span>`)}
+    <div class="capture-steps">
+      ${notConnected}${consent}
+      <div id="capture-message">${errorHtml}</div>
+      <ol class="steps">${[step1, step2, step3, step4].map((item) => `<li>${item}</li>`).join('')}</ol>
     </div>`;
 }
 function markerFor(segmentId) {
@@ -1076,7 +1131,7 @@ function showModal(kind) {
     const picker = state.courses.length > 1
       ? `<label><span class="field-label">Course</span><select class="input" id="lecture-course">${state.courses.map((course) => `<option value="${esc(course.id)}" ${course.id === wanted ? 'selected' : ''}>${esc(course.code)}${course.title ? ` ${esc(course.title)}` : ''}</option>`).join('')}</select></label>`
       : '';
-    body.innerHTML = `<form class="modal-form" id="lecture-form"><label><span class="field-label">Lesson title</span><input class="input" id="lecture-title" required placeholder="Enter the lesson title" maxlength="120"/></label>${picker}<label><span class="field-label">Lecture date</span><input class="input" id="lecture-date" type="date" required value="${new Date().toISOString().slice(0,10)}"/></label><button class="button button-gold" type="submit">Create lesson <span>↗</span></button></form><p class="modal-foot">Anyone in the class can add a lesson. Same-lesson recordings are grouped manually. Lectio will not guess duplicates or merge lectures.</p>`;
+    body.innerHTML = `<form class="modal-form" id="lecture-form"><label><span class="field-label">Lesson title</span><input class="input" id="lecture-title" required placeholder="For example Week 3: Fluid pressure" maxlength="120"/></label>${picker}<label><span class="field-label">Lecture date</span><input class="input" id="lecture-date" type="date" required value="${new Date().toISOString().slice(0,10)}"/></label><button class="button button-gold" type="submit">Create lesson <span>↗</span></button></form><p class="modal-foot">Anyone in the class can add a lesson.</p>`;
   } else if (kind === 'share') {
     title.textContent = 'Share with classmates';
     eyebrow.textContent = 'INVITE';
@@ -1503,7 +1558,7 @@ function parseMoment(value) {
 async function addPhotoFile(file, momentText) {
   if (!file) return null;
   if (!isApiMode()) throw new Error('Join a connected class before adding board photos. This class is not connected.');
-  if (!$('#consent-check')?.checked) throw new Error('Confirm that you have permission to share the recording and photo first.');
+  if (!consentGiven() && !$('#consent-check')?.checked) throw new Error('Tick the permission box first.');
   if (!['image/jpeg','image/png','image/webp'].includes(file.type)) throw new Error(`${file.name} is not a JPEG, PNG or WebP photo.`);
   if (file.size > MAX_PHOTO_BYTES) throw new Error(`${file.name} is ${formatBytes(file.size)}. The limit is ${formatBytes(MAX_PHOTO_BYTES)}.`);
   const form = new FormData();
@@ -1531,7 +1586,7 @@ async function addPhotoFiles(files) {
   const unplaced = added.filter((photo) => photo.placement === 'unplaced').length;
   const parts = [];
   if (added.length) parts.push(`${added.length === 1 ? 'Board photo' : `${added.length} board photos`} added.`);
-  if (unplaced) parts.push(`${unplaced === 1 ? 'One needs' : `${unplaced} need`} a moment: open the lesson notes to set it.`);
+  if (unplaced) parts.push(`${unplaced === 1 ? 'One photo needs' : `${unplaced} photos need`} a time. Add it under the photo.`);
   if (failed.length) parts.push(failed[0] + (failed.length > 1 ? ` (and ${failed.length - 1} more)` : ''));
   toast(parts.join(' '));
 }
@@ -1823,7 +1878,7 @@ async function runUpdateCheck() {
 }
 function startRecording() {
   if (!isApiMode()) return toast('Join a connected class before recording. This class is not connected.');
-  if (!$('#consent-check')?.checked) return toast('Please confirm permission before recording.');
+  if (needConsent()) return;
   if (!canRecord()) return toast('Recording is unavailable. Use Upload instead.');
   if (allRecordings().length >= 3) return toast('This lecture has reached the limit of 3 recordings.');
   navigator.mediaDevices.getUserMedia({ audio: { echoCancellation:true, noiseSuppression:true, autoGainControl:true } }).then((stream) => {
@@ -1862,8 +1917,8 @@ function startRecording() {
     render();
     requestWakeLock();
     state.recordElapsedTimer = setInterval(() => {
-      const label = $('#record-start span');
-      if (label) label.textContent = `Recording ${formatTime((Date.now() - state.recordStartedAt) / 1000)}`;
+      const label = $('#record-timer');
+      if (label) label.textContent = formatClock((Date.now() - state.recordStartedAt) / 1000);
     }, 1000);
     toast('Recording started. Keep this page open and your screen on until you press Stop.');
   }).catch((error) => toast(error.name === 'NotAllowedError' ? 'Microphone permission was not granted. Use Upload instead.' : `Microphone unavailable: ${error.message}`));
@@ -2293,12 +2348,18 @@ async function downloadStudyPack() {
 function wireDynamicInputs() {
   const consent = $('#consent-check');
   if (consent) consent.addEventListener('change', () => {
-    const busy = ['queued','running'].includes(state.lecture.job?.status);
-    const canShare = consent.checked && !state.recording && !busy && isApiMode();
-    const start = $('#record-start'); if (start) start.disabled = !canShare || !canRecord() || allRecordings().length >= 3;
-    const upload = $('#audio-upload'); if (upload) upload.disabled = !canShare || allRecordings().length >= 3;
-    const photo = $('#photo-upload'); if (photo) photo.disabled = !canShare;
+    setConsent(consent.checked);
+    state.consentNeeded = false;
+    if (consent.checked) { const note = $('.consent-needed'); if (note) note.remove(); $('.capture-consent')?.classList.remove('needs'); }
   });
+}
+// Asking for permission is a tick box near the top. Buttons stay usable; if it is not ticked yet, the box says so.
+function needConsent() {
+  if (consentGiven()) return false;
+  state.consentNeeded = true;
+  state.focusSelector = '#consent-check';
+  render();
+  return true;
 }
 
 const HERO_VIDEO_SOURCES = [
@@ -2463,6 +2524,8 @@ document.addEventListener('click', async (event) => {
     else if (action === 'share-qr-download') await shareQrDownload();
     else if (action === 'refresh-lecture') await refreshLectureStatus();
     else if (action === 'record-start') startRecording();
+    else if (action === 'pick-audio') { if (!needConsent()) $('#audio-upload')?.click(); }
+    else if (action === 'pick-photos') { if (!needConsent()) $('#photo-upload')?.click(); }
     else if (action === 'record-stop') stopRecording();
     else if (action === 'process') processLecture(state.lecture.revision > 0);
     else if (action === 'source') await activateSource(actionNode.dataset.segment);
@@ -2493,7 +2556,7 @@ document.addEventListener('submit', async (event) => {
 document.addEventListener('change', async (event) => {
   if (event.target.id === 'audio-upload') {
     const file = event.target.files?.[0]; if (!file) return;
-    if (!$('#consent-check')?.checked) { toast('Please confirm permission before uploading.'); event.target.value=''; return; }
+    if (needConsent()) { event.target.value=''; return; }
     try { const duration = await validateAudioFile(file); await addAudioFile(file,duration); }
     catch (error) { toast(error.message); }
     event.target.value = '';
@@ -2506,11 +2569,7 @@ document.addEventListener('change', async (event) => {
   }
   if (event.target.id === 'photo-upload') {
     const files = [...(event.target.files || [])]; if (!files.length) return;
-    if (!$('#consent-check')?.checked) {
-      toast('Please confirm permission before uploading.');
-      event.target.value = '';
-      return;
-    }
+    if (needConsent()) { event.target.value = ''; return; }
     try { await addPhotoFiles(files); } catch (error) { toast(error.message); }
     event.target.value = '';
   }
