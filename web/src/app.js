@@ -781,7 +781,7 @@ function renderRecordingItem(recording) {
       ? `<audio class="recording-audio-preview" controls preload="metadata" src="${esc(previewUrl)}" aria-label="Listen to ${esc(recording.fileName)}"></audio>`
       : `<button class="recording-preview-action" type="button" data-action="recording-listen" data-recording-id="${esc(recording.id)}">Listen to original recording</button>`)
     : '<small>Original audio is not available.</small>';
-  return `<div class="recording-item"><div><strong>${esc(recording.fileName)}</strong><small>Uploaded by ${esc(recording.uploadedBy || 'Classmate')}. Duration ${formatTime(recording.durationSec)}. Size ${(recording.sizeBytes / 1024 / 1024).toFixed(1)} MB.</small>${score !== null ? `<div class="quality-meter"><i style="width:${score}%"></i></div><small>Comparison signal ${score}/100 (heuristic)${flags ? `. Listen for: ${esc(flags)}` : ''}</small>` : `<small>Waiting for audio comparison</small>`}<div class="recording-preview" data-recording-preview="${esc(recording.id)}">${preview}</div></div><div class="recording-side">${isPublished ? '<b>Selected recording</b>' : pending ? '<b>Pending selection</b>' : !canPublish() ? '' : `<label><input type="radio" name="recording-choice" value="${esc(recording.id)}" aria-label="Select ${esc(recording.fileName)}" ${state.selectedRecordingId === recording.id ? 'checked' : ''} /> <span aria-hidden="true">Select</span></label>`}</div></div>`;
+  return `<div class="recording-item"><div><strong>${esc(recording.fileName)}</strong><small>Uploaded by ${esc(recording.uploadedBy || 'Classmate')}. Duration ${formatTime(recording.durationSec)}. Size ${(recording.sizeBytes / 1024 / 1024).toFixed(1)} MB.</small>${score !== null ? `<div class="quality-meter"><i style="width:${score}%"></i></div><small>Comparison signal ${score}/100 (heuristic)${flags ? `. Listen for: ${esc(flags)}` : ''}</small>` : `<small>Waiting for audio comparison</small>`}${contributionNote(recording)}<div class="recording-preview" data-recording-preview="${esc(recording.id)}">${preview}</div></div><div class="recording-side">${isPublished ? '<b>Selected recording</b>' : pending ? '<b>Pending selection</b>' : !canPublish() ? '' : `<label><input type="radio" name="recording-choice" value="${esc(recording.id)}" aria-label="Select ${esc(recording.fileName)}" ${state.selectedRecordingId === recording.id ? 'checked' : ''} /> <span aria-hidden="true">Select</span></label>`}</div></div>`;
 }
 
 async function loadRecordingPreview(recordingId) {
@@ -818,6 +818,17 @@ function formatClock(seconds) {
   const total = Math.max(0, Math.floor(seconds));
   return `${Math.floor(total / 60)}:${String(total % 60).padStart(2, '0')}`;
 }
+function contributionNote(recording) {
+  if (!state.memberName || recording.uploadedBy !== state.memberName) return '';
+  if (recording.contribution === 'used') return '<small class="contribution contribution-used">Your recording helped: Lectio used it for the notes.</small>';
+  if (recording.contribution === 'compared') return '<small class="contribution">Your recording was compared with the others.</small>';
+  return '<small class="contribution">Your recording is waiting to be compared.</small>';
+}
+function retiredNotes() {
+  const mine = (state.lecture?.retiredRecordings || []).filter((r) => state.memberName && r.uploadedBy === state.memberName);
+  if (!mine.length) return '';
+  return `<ul class="recording-simple-list">${mine.map((r) => `<li class="recording-simple"><div><strong>${esc(r.fileName)}</strong><small class="contribution">Your recording helped: it was compared, and Lectio kept the clearest ones. The file has been removed to save space.</small></div></li>`).join('')}</ul>`;
+}
 function renderRecordingSimple(recording) {
   const length = recording.durationSec ? `Length ${formatClock(recording.durationSec)}. ` : '';
   const previewUrl = state.mediaUrls?.get(`recording:${recording.id}`);
@@ -826,7 +837,7 @@ function renderRecordingSimple(recording) {
       ? `<audio class="recording-audio-preview" controls preload="metadata" src="${esc(previewUrl)}" aria-label="Listen to ${esc(recording.fileName)}"></audio>`
       : `<button class="button button-quiet button-small" type="button" data-action="recording-listen" data-recording-id="${esc(recording.id)}">Listen</button>`)
     : '';
-  return `<li class="recording-simple"><div><strong>${esc(recording.fileName)}</strong><small>${length}Added by ${esc(recording.uploadedBy || 'a classmate')}</small></div><div class="recording-preview" data-recording-preview="${esc(recording.id)}">${preview}</div></li>`;
+  return `<li class="recording-simple"><div><strong>${esc(recording.fileName)}</strong><small>${length}Added by ${esc(recording.uploadedBy || 'a classmate')}</small>${contributionNote(recording)}</div><div class="recording-preview" data-recording-preview="${esc(recording.id)}">${preview}</div></li>`;
 }
 function captureBlocker({ recordings, busy, canContribute }) {
   if (!canContribute) return 'Lectio cannot reach your class right now';
@@ -842,7 +853,7 @@ function renderCapture() {
   const busy = ['queued','running'].includes(state.lecture.job?.status);
   const recordAvailable = canRecord();
   const canContribute = isApiMode();
-  const full = recordings.length >= 3;
+  const full = false;
   const currentError = state.lecture.error || state.lecture.job?.error || null;
   const errorHtml = currentError ? (currentError.code === 'backend_not_configured' ? `<div class="service-notice" role="alert"><strong>Your notes cannot be prepared yet.</strong><p>Lectio is not set up to do this at the moment. Please tell the person who looks after your Lectio site.</p></div>` : currentError.code === 'connection_lost' ? `<div class="warning-line" role="alert"><strong>The connection was interrupted.</strong><p>Your published notes have not changed. Check your internet, then see how it is going.</p><button class="inline-link" data-action="refresh-lecture">Check progress</button></div>` : `<div class="error-line" role="alert"><strong>That did not work.</strong><p>${esc(currentError.message || 'Check your internet connection and try again.')}</p>${currentError.retryable ? ' <button class="inline-link" data-action="process">Try again</button>' : ''}</div>`) : '';
   const notConnected = !canContribute ? `<div class="service-notice access-notice" role="status"><strong>Lectio cannot reach your class right now.</strong><p>Check your internet connection. Recordings and photos cannot be added until it is back.</p></div>` : '';
@@ -862,14 +873,14 @@ function renderCapture() {
   const recordingList = recordings.length > 1
     ? `<div class="recording-compare"><p class="step-sub">Your recordings</p>${learnMore('Lectio compares the recordings and suggests the clearest one for your notes. The comparison is a guide, not a guarantee. Listen, and choose another if it sounds better.')}<div class="recording-list">${recordings.map(renderRecordingItem).join('')}</div>${state.lecture.selection ? `<div class="warning-line">${esc(state.lecture.selection.explanation || 'Lectio suggested a recording. Listen and choose another if needed.')}</div>` : ''}</div>`
     : (recordings.length ? `<ul class="recording-simple-list">${recordings.map(renderRecordingSimple).join('')}</ul>` : '');
-  const step1 = `<section class="step" aria-labelledby="step-1-title">${stepHead(1, 'Record or upload', recordings.length > 0, `Recordings: ${recordings.length} added (up to 3 per lesson)`, 'Recordings: none yet (up to 3 per lesson)')}
+  const step1 = `<section class="step" aria-labelledby="step-1-title">${stepHead(1, 'Record or upload', recordings.length > 0, `Recordings: ${recordings.length} added`, 'Recordings: none yet')}
     <p class="step-help" ${state.recording ? 'role="status"' : ''}>${step1Help}</p>
     <div class="step-actions">${recordControl}${uploadControl}</div>
-    ${(!full && !state.recording) ? '<p class="step-note">Several people recorded? Add each recording. Lectio suggests the clearest one and you can pick another.</p>' : ''}
-    ${full ? '<p class="step-note">You have added the most recordings a lesson can have (3).</p>' : ''}
+    ${(!full && !state.recording) ? '<p class="step-note">Anyone in the class can add a recording. Lectio compares them and keeps the clearest.</p>' : ''}
     <p class="step-note upload-status" id="upload-status" role="status">${esc(state.uploadStatus || '')}</p>
-    ${learnMore('Each lesson can have up to 3 recordings, each up to 150 MB. That holds a full lecture of several hours. Long files upload in parts and carry on if your connection drops.')}
+    ${learnMore('Each recording can be up to 150 MB, which holds a full lecture of several hours. Long files upload in parts and carry on if your connection drops. When the notes are published, Lectio keeps the clearest few recordings and removes the rest to save space. You can still choose another recording for a day after that.')}
     ${recordingList}
+    ${retiredNotes()}
   </section>`;
 
   // Step 2: board photos
@@ -1520,7 +1531,6 @@ async function uploadAudioChunked(file) {
 }
 async function addAudioFile(file, duration) {
   if (!isApiMode()) throw new Error('Join your connected class before adding a recording. The class service is not connected, so uploads cannot be shared yet.');
-  if (allRecordings().length >= 3) throw new Error('This lecture has reached the limit of 3 recordings.');
   if (state.uploading) throw new Error('An upload is already in progress.');
   state.uploading = true;
   try {
@@ -1881,7 +1891,6 @@ function startRecording() {
   if (!isApiMode()) return toast('Join a connected class before recording. This class is not connected.');
   if (needConsent()) return;
   if (!canRecord()) return toast('Recording is unavailable. Use Upload instead.');
-  if (allRecordings().length >= 3) return toast('This lecture has reached the limit of 3 recordings.');
   navigator.mediaDevices.getUserMedia({ audio: { echoCancellation:true, noiseSuppression:true, autoGainControl:true } }).then((stream) => {
     const mimeType = supportedMime();
     const recorder = new MediaRecorder(stream, { ...(mimeType ? { mimeType } : {}), audioBitsPerSecond: RECORDING_BITS_PER_SECOND });

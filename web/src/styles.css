@@ -2009,3 +2009,6 @@ select.input { appearance: auto; }
   .button-big { flex-basis: 100%; max-width: none; }
   .capture-photo:has(.photo-when) { grid-template-columns: 1fr; }
 }
+
+.contribution { display: block; margin-top: 4px; color: #5a5448; font-weight: 600; }
+.contribution-used { color: #1d6b3a; }

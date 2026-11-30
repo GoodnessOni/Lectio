@@ -65,8 +65,8 @@ test('the new lesson screen is a guided stepper without developer wording', () =
   for (const word of ['secure browser context', 'Prepare notes for review']) {
     assert.ok(!body.includes(word), `${word} should not be shown`);
   }
-  for (const word of ['Recordings: none yet (up to 3 per lesson)', 'Several people recorded?']) assert.ok(body.includes(word), `${word} should be shown`);
-  assert.ok(!/recordings\.length\} of 3/.test(body), 'no 0/3 style counter');
+  for (const word of ['Recordings: none yet', 'Anyone in the class can add a recording', 'Your recording helped']) assert.ok(body.includes(word), `${word} should be shown`);
+  assert.ok(!/up to 3|of 3|limit of 3|>= 3\)/.test(body.replace(/s >= 3600/g, '')), 'no fixed recording limit in the wording or checks');
   for (const word of ['Record or upload', 'Board photos', 'Add a graph', 'Get your notes', 'Add a recording first']) {
     assert.ok(body.includes(word), `${word} should be shown`);
   }
