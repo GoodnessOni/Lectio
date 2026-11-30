@@ -1961,6 +1961,7 @@ select.input { appearance: auto; }
 .step-num.done { background: #1d6b3a; }
 .step-title { margin: 0; font-size: clamp(20px, 3.4vw, 24px); letter-spacing: -.01em; line-height: 1.2; }
 .optional-tag { font-size: 13px; font-weight: 700; color: #5b574d; border: 1px solid #cfc9b9; border-radius: 999px; padding: 2px 9px; margin-left: 6px; vertical-align: middle; letter-spacing: 0; }
+.step-pending { margin: 2px 0 0; color: #5a5448; font-weight: 600; font-size: 15px; }
 .step-done { margin: 2px 0 0; color: #1d6b3a; font-weight: 700; font-size: 15px; }
 .step-help { margin: 4px 0 16px; font-size: 17px; line-height: 1.45; color: #2b2922; }
 .step-note { margin: 10px 0 0; color: #4d493f; font-size: 15px; }

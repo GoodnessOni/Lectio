@@ -808,8 +808,8 @@ async function loadRecordingPreview(recordingId) {
 }
 // The add-to-lesson screen is a short guided path: record or upload, add board photos, add a graph,
 // then get the notes. Each step has one line of help; the detail sits behind "Learn more".
-function stepHead(number, title, done, doneText) {
-  return `<div class="step-head"><span class="step-num ${done ? 'done' : ''}" aria-hidden="true">${done ? '✓' : number}</span><div><h2 class="step-title" id="step-${number}-title"><span class="sr-only">Step ${number}. </span>${title}</h2>${done ? `<p class="step-done">${esc(doneText)}</p>` : ''}</div></div>`;
+function stepHead(number, title, done, doneText, pendingText = '') {
+  return `<div class="step-head"><span class="step-num ${done ? 'done' : ''}" aria-hidden="true">${done ? '✓' : number}</span><div><h2 class="step-title" id="step-${number}-title"><span class="sr-only">Step ${number}. </span>${title}</h2>${done ? `<p class="step-done">${esc(doneText)}</p>` : (pendingText ? `<p class="step-pending">${esc(pendingText)}</p>` : '')}</div></div>`;
 }
 function learnMore(text) {
   return `<details class="learn-more"><summary>Learn more</summary><p>${text}</p></details>`;
@@ -860,11 +860,12 @@ function renderCapture() {
     ? 'Recording. Keep this page open and your screen on until you press Stop.'
     : (recordAvailable ? 'Record the lecture here, or upload a recording you already have.' : 'Recording is not available in this browser. Upload a recording you already have.');
   const recordingList = recordings.length > 1
-    ? `<div class="recording-compare"><p class="step-sub">Your recordings (${recordings.length} of 3)</p>${learnMore('Lectio compares them and suggests the clearest one for your notes. The comparison is a guide, not a guarantee. Listen, and choose another if it sounds better.')}<div class="recording-list">${recordings.map(renderRecordingItem).join('')}</div>${state.lecture.selection ? `<div class="warning-line">${esc(state.lecture.selection.explanation || 'Lectio suggested a recording. Listen and choose another if needed.')}</div>` : ''}</div>`
+    ? `<div class="recording-compare"><p class="step-sub">Your recordings</p>${learnMore('Lectio compares the recordings and suggests the clearest one for your notes. The comparison is a guide, not a guarantee. Listen, and choose another if it sounds better.')}<div class="recording-list">${recordings.map(renderRecordingItem).join('')}</div>${state.lecture.selection ? `<div class="warning-line">${esc(state.lecture.selection.explanation || 'Lectio suggested a recording. Listen and choose another if needed.')}</div>` : ''}</div>`
     : (recordings.length ? `<ul class="recording-simple-list">${recordings.map(renderRecordingSimple).join('')}</ul>` : '');
-  const step1 = `<section class="step" aria-labelledby="step-1-title">${stepHead(1, 'Record or upload', recordings.length > 0, `${recordings.length} ${recordings.length === 1 ? 'recording' : 'recordings'} added`)}
+  const step1 = `<section class="step" aria-labelledby="step-1-title">${stepHead(1, 'Record or upload', recordings.length > 0, `Recordings: ${recordings.length} added (up to 3 per lesson)`, 'Recordings: none yet (up to 3 per lesson)')}
     <p class="step-help" ${state.recording ? 'role="status"' : ''}>${step1Help}</p>
     <div class="step-actions">${recordControl}${uploadControl}</div>
+    ${(!full && !state.recording) ? '<p class="step-note">Several people recorded? Add each recording. Lectio suggests the clearest one and you can pick another.</p>' : ''}
     ${full ? '<p class="step-note">You have added the most recordings a lesson can have (3).</p>' : ''}
     <p class="step-note upload-status" id="upload-status" role="status">${esc(state.uploadStatus || '')}</p>
     ${learnMore('Each lesson can have up to 3 recordings, each up to 150 MB. That holds a full lecture of several hours. Long files upload in parts and carry on if your connection drops.')}
