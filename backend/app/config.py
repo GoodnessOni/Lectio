@@ -90,6 +90,9 @@ class Settings:
     groq_chat_model: str
     groq_timeout_sec: float
     duration_tolerance_sec: float
+    gemini_api_key: str | None = field(repr=False, default=None)
+    gemini_model: str = "gemini-2.5-flash"
+    gemini_timeout_sec: float = 60.0
     max_photo_bytes: int = 20 * 1024 * 1024
     max_chunk_bytes: int = 8 * 1024 * 1024
     upload_session_ttl_sec: int = 24 * 3600
@@ -159,6 +162,10 @@ class Settings:
     def provider_configured(self) -> bool:
         return bool(self.groq_api_key)
 
+    @property
+    def board_reader_configured(self) -> bool:
+        return bool(self.gemini_api_key)
+
 
 def _clean_env(name: str) -> str | None:
     value = (os.environ.get(name) or "").strip()
@@ -197,9 +204,8 @@ def load_settings(data_dir: Path | None = None) -> Settings:
     reader = Path(
         os.environ.get("LECTIO_OFFLINE_READER_DIR") or (REPO_ROOT / "offline-reader")
     )
-    key = os.environ.get("GROQ_API_KEY") or None
-    if key is not None:
-        key = key.strip() or None
+    key = _clean_env("GROQ_API_KEY")
+    gemini_key = _clean_env("GEMINI_API_KEY") or _clean_env("GOOGLE_API_KEY")
     origins = _origins(
         os.environ.get(
             "CORS_ORIGINS",
@@ -223,6 +229,9 @@ def load_settings(data_dir: Path | None = None) -> Settings:
         ),
         groq_chat_model=os.environ.get("GROQ_CHAT_MODEL", "llama-3.3-70b-versatile"),
         groq_timeout_sec=float(os.environ.get("GROQ_TIMEOUT_SEC", "120")),
+        gemini_api_key=gemini_key,
+        gemini_model=_clean_env("GEMINI_MODEL") or "gemini-2.5-flash",
+        gemini_timeout_sec=float(os.environ.get("GEMINI_TIMEOUT_SEC", "60")),
         duration_tolerance_sec=float(os.environ.get("LECTIO_DURATION_TOLERANCE_SEC", "1.0")),
         max_photo_bytes=_int_env("LECTIO_MAX_PHOTO_BYTES", 20 * 1024 * 1024),
         max_chunk_bytes=_int_env("LECTIO_MAX_CHUNK_BYTES", 8 * 1024 * 1024),

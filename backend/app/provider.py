@@ -81,6 +81,40 @@ class ProviderError(Exception):
         return {"code": self.code, "message": self.message, "retryable": self.retryable}
 
 
+# A free-tier limit that resets within this many seconds is waited out. A longer wait (for example a
+# daily allowance that is used up) is not: the job stops with a plain message and can be run again later.
+MAX_WAIT_SEC = 90.0
+
+
+def run_with_retries(call, max_attempts: int = MAX_ATTEMPTS, sleep=time.sleep, label: str = "The AI provider"):
+    """Retry rate limits (HTTP 429), upstream 5xx and transport hiccups with a growing pause.
+
+    The provider's own Retry-After hint is used when it gives one. Everything else fails at once.
+    """
+    delay = 2.0
+    for attempt in range(1, max(1, max_attempts) + 1):
+        try:
+            return call()
+        except ProviderError as exc:
+            transient = exc.retryable and exc.status in (None, 429, 500, 502, 503, 504)
+            if not transient or attempt == max(1, max_attempts):
+                raise
+            wait = exc.retry_after if exc.retry_after is not None else delay
+            if wait > MAX_WAIT_SEC:
+                minutes = max(1, round(wait / 60))
+                raise ProviderError(
+                    f"{label} has reached its free limit for now. Try again in about {minutes} "
+                    f"minute{'s' if minutes != 1 else ''}.",
+                    retryable=True,
+                    code="provider_rate_limited",
+                    status=exc.status,
+                    retry_after=wait,
+                ) from exc
+            sleep(min(max(wait, 0.0), MAX_WAIT_SEC))
+            delay = min(delay * 2, 30.0)
+    raise ProviderError("Provider request failed.", retryable=True)  # pragma: no cover
+
+
 class AIProvider(Protocol):
     def transcribe(self, audio_path: Path, mime_type: str) -> dict: ...
     def generate(self, transcript: dict) -> dict: ...
@@ -443,18 +477,7 @@ class GroqProvider:
 
     def _with_retries(self, call):
         """Retry rate limits, upstream 5xx and transport hiccups with a short backoff."""
-        delay = 2.0
-        for attempt in range(1, self._max_attempts + 1):
-            try:
-                return call()
-            except ProviderError as exc:
-                transient = exc.retryable and exc.status in (None, 429, 500, 502, 503, 504)
-                if not transient or attempt == self._max_attempts:
-                    raise
-                wait = exc.retry_after if exc.retry_after is not None else delay
-                self._sleep(min(max(wait, 0.0), 60.0))
-                delay = min(delay * 2, 30.0)
-        raise ProviderError("Provider request failed.", retryable=True)  # pragma: no cover
+        return run_with_retries(call, self._max_attempts, self._sleep, "Groq")
 
     def _failure(self, response, what: str) -> ProviderError:
         detail = _safe_provider_error_detail(response, self._api_key)

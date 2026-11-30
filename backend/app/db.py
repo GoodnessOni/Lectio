@@ -21,7 +21,7 @@ from typing import Any, Iterable
 
 log = logging.getLogger("lectio.db")
 
-SCHEMA_VERSION = 10
+SCHEMA_VERSION = 11
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS schema_migrations (
@@ -352,9 +352,16 @@ def _migrate_v10(conn: Any) -> None:
     _add_column(conn, "recordings", "discarded_at", "TEXT")
 
 
+def _migrate_v11(conn: Any) -> None:
+    """Reading a board photo with AI: the words found, and whether it worked."""
+    _add_column(conn, "photos", "board_text", "TEXT")
+    _add_column(conn, "photos", "board_status", "TEXT")
+    _add_column(conn, "photos", "board_read_at", "TEXT")
+
+
 MIGRATIONS = [
     (2, _migrate_v2), (3, _migrate_v3), (4, _migrate_v4), (5, _migrate_v5), (6, _migrate_v6), (7, _migrate_v7),
-    (8, _migrate_v8), (9, _migrate_v9), (10, _migrate_v10),
+    (8, _migrate_v8), (9, _migrate_v9), (10, _migrate_v10), (11, _migrate_v11),
 ]
 
 

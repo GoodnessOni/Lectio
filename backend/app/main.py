@@ -13,7 +13,7 @@ from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any
 
-from fastapi import FastAPI, File, Form, Query, Request, UploadFile
+from fastapi import BackgroundTasks, FastAPI, File, Form, Query, Request, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse, Response
 from starlette.concurrency import run_in_threadpool
@@ -36,7 +36,8 @@ from .errors import (
 from .ids import new_id, utc_now
 from .ratelimit import RateLimiter, client_ip
 from .pipeline import JobRunner, Pipeline
-from .provider import provider_from_settings
+from .provider import ProviderError, ProviderNotConfigured, provider_from_settings
+from .vision import board_reader_from_settings
 from .sniff import SniffError, sniff_audio, sniff_image
 from .uploads import UploadSession, UploadStore
 from .store import serialize_job, serialize_lecture, serialize_photo, serialize_recording
@@ -432,6 +433,7 @@ def create_app(
     provider=None,
     worker_mode: str = "thread",
     media_store=None,
+    board_reader=None,
 ) -> FastAPI:
     settings = settings or load_settings()
     settings.data_dir.mkdir(parents=True, exist_ok=True)
@@ -444,6 +446,8 @@ def create_app(
         log.error("media store is not ready: %s", exc)
     db = open_database(settings)
     ai = provider if provider is not None else provider_from_settings(settings)
+    reader = board_reader if board_reader is not None else board_reader_from_settings(settings)
+    board_reading_on = board_reader is not None or settings.board_reader_configured
     pipeline = Pipeline(db, media, ai)
     runner = JobRunner(pipeline, mode=worker_mode)
 
@@ -463,6 +467,7 @@ def create_app(
     app.state.db = db
     app.state.media = media
     app.state.provider = ai
+    app.state.board_reader = reader
     app.state.runner = runner
     app.state.pipeline = pipeline
     limiter = RateLimiter()
@@ -1347,6 +1352,7 @@ def create_app(
     @app.post("/v1/lectures/{lecture_id}/photos", status_code=201)
     async def upload_photo(
         request: Request,
+        background: BackgroundTasks,
         lecture_id: str,
         file: UploadFile = File(...),
         timestampSec: str | None = Form(None),
@@ -1400,7 +1406,58 @@ def create_app(
                 captured_at=taken.isoformat().replace("+00:00", "Z") if taken else None,
                 capture_source=source,
             )
+            if board_reading_on:
+                store.set_board_result(db, photo["id"], "pending")
+        if board_reading_on:
+            background.add_task(_read_board, photo["id"])
         return {"photo": _photo_view(lecture_id, photo["id"])}
+
+    def _read_board(photo_id: str) -> None:
+        """Ask the board reader what the photo says and save the answer. Never raises."""
+        try:
+            photo = store.photo_by_id(db, photo_id)
+            asset = store.asset_by_id(db, photo["asset_id"]) if photo else None
+            if photo is None or asset is None:
+                return
+            try:
+                with media.local_copy(asset["rel_path"]) as path:
+                    result = reader.read(path, photo["mime_type"])
+            except ProviderNotConfigured:
+                with db.immediate():
+                    if store.photo_by_id(db, photo_id):
+                        store.set_board_result(db, photo_id, "failed")
+                return
+            status, text = ("read", result["text"]) if result.get("readable") else ("unreadable", None)
+            with db.immediate():
+                if store.photo_by_id(db, photo_id):
+                    store.set_board_result(db, photo_id, status, text)
+        except ProviderError as exc:
+            log.warning("board photo %s was not read: %s", photo_id, exc.message)
+            with db.immediate():
+                if store.photo_by_id(db, photo_id):
+                    store.set_board_result(db, photo_id, "failed")
+        except Exception:  # noqa: BLE001 - a background read must never take the service down
+            log.warning("board photo %s was not read", photo_id, exc_info=True)
+
+    @app.post("/v1/photos/{photo_id}/read")
+    async def read_board_photo(request: Request, photo_id: str):
+        """Read (or read again) the words on a board photo. Needs the uploader or an editor."""
+        photo, _lecture = _require_photo(request, photo_id, "read it")
+        if not board_reading_on:
+            raise AppError(503, "provider_not_configured", "Reading board photos is not set up yet.")
+        with db.immediate():
+            store.set_board_result(db, photo_id, "pending")
+        await run_in_threadpool(_read_board, photo_id)
+        return {"photo": _photo_view(photo["lecture_id"], photo_id)}
+
+    @app.get("/v1/ai/status")
+    def ai_status():
+        """Which AI helpers are switched on. Only yes or no, never a key."""
+        return {
+            "transcription": settings.provider_configured or provider is not None,
+            "notes": settings.provider_configured or provider is not None,
+            "boardReading": board_reading_on,
+        }
 
     @app.patch("/v1/photos/{photo_id}")
     async def update_photo(request: Request, photo_id: str):

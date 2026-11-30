@@ -35,7 +35,7 @@ const privacy = {
   <li>The database and the stored files (recordings, photos and generated material) are on Supabase, in the European Union (Frankfurt).</li>
   <li>The Lectio service that runs the logic is hosted on Render, in Frankfurt.</li>
   <li>The website files you download to open Lectio are served by Vercel and Render. They carry no class data.</li>
-  <li>To turn audio into text and to write notes and questions, Lectio sends the audio or text to an artificial intelligence provider that the service is set up to use, such as Groq, when that is switched on. That provider processes it to return a result.</li>
+  <li>To turn audio into text and to write notes and questions, Lectio sends the audio or the transcript to an artificial intelligence provider that the service is set up to use, such as Groq, when that is switched on. To read the words on a board photo, Lectio sends the photo to Google Gemini, when that is switched on. These providers process the content to return a result. Free plans of such services may allow the provider to use what is sent to improve its own products, so do not record or photograph anything private.</li>
   <li>Our hosts keep ordinary server logs, such as the time of a request, for security and to fix faults.</li>
 </ul>
 

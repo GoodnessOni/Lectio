@@ -33,6 +33,25 @@ Default CORS origins: `http://localhost:5173` and `http://127.0.0.1:5173`. Chang
 
 By default data and uploaded media go to `backend/var/` (or `LECTIO_DATA_DIR`): a SQLite file and a media folder. To keep them somewhere that survives a restart of the host, see [Hosted storage](#hosted-storage).
 
+## AI helpers (Groq and Google Gemini, free tiers)
+
+Both are optional. Without a key the rest of Lectio works; only the step that needs that helper says so in plain words.
+
+| Variable | What it does |
+| --- | --- |
+| `GROQ_API_KEY` | Turns on transcription (Whisper large v3 turbo) and note and question writing. Without it, processing a lesson stops with `provider_not_configured` and the recordings stay safe. |
+| `GROQ_TRANSCRIBE_MODEL`, `GROQ_CHAT_MODEL`, `GROQ_TIMEOUT_SEC` | Model names and the wait per call. Defaults `whisper-large-v3-turbo`, `llama-3.3-70b-versatile`, 120. |
+| `GEMINI_API_KEY` | Turns on reading board photos. `GOOGLE_API_KEY` is accepted as another name. Without it photos upload and place as before, with no text read from them. |
+| `GEMINI_MODEL`, `GEMINI_TIMEOUT_SEC` | Defaults `gemini-2.5-flash` and 60. |
+| `LECTIO_TRANSCRIBE_CHUNK_SEC` | Length of each piece of a long recording, default 600. |
+
+How it behaves on the free tiers:
+
+- A recording over 20 MB or 30 minutes is cut into small speech-quality pieces (about 1.8 MB per 10 minutes) so every request is far below Groq's 25 MB file limit. Timings are put back together.
+- A rate limit (HTTP 429), a server error or a network hiccup is retried up to 4 times, waiting as long as the provider asks (otherwise 2, 4, 8 seconds). If the provider asks for more than 90 seconds, for example when the daily allowance is used up, Lectio stops at once with "has reached its free limit for now. Try again in about N minutes" (`provider_rate_limited`, retryable) and the lesson can be processed again later.
+- Large board photos are shrunk before they are sent to Gemini. A new photo is read in the background; the person can read it again with `POST /v1/photos/{photoId}/read`.
+- `GET /v1/ai/status` says yes or no for `transcription`, `notes` and `boardReading`. It never shows a key.
+
 ## Hosted storage
 
 Two switches, independent of each other. Neither is needed for local use.

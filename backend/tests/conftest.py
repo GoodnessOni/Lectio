@@ -96,6 +96,8 @@ def tmp_settings(tmp_path, monkeypatch, pg_url, request):
     reader_dir = tmp_path / "offline-reader"
     # Do not inherit a real key if one is later present in the environment.
     monkeypatch.delenv("GROQ_API_KEY", raising=False)
+    monkeypatch.delenv("GEMINI_API_KEY", raising=False)
+    monkeypatch.delenv("GOOGLE_API_KEY", raising=False)
     monkeypatch.setenv("LECTIO_DATA_DIR", str(data_dir))
     monkeypatch.setenv("LECTIO_OFFLINE_READER_DIR", str(reader_dir))
     monkeypatch.setenv("CORS_ORIGINS", "http://localhost:5173")

@@ -471,6 +471,18 @@ def update_photo(db: Database, photo_id: str, *, timestamp_sec: float | None, se
     return photo_by_id(db, photo_id)  # type: ignore[return-value]
 
 
+BOARD_STATUSES = {"pending", "read", "unreadable", "failed"}
+
+
+def set_board_result(db: Database, photo_id: str, status: str, text: str | None = None) -> None:
+    """Record what reading a board photo gave. status is one of BOARD_STATUSES."""
+    assert status in BOARD_STATUSES
+    db.execute(
+        "UPDATE photos SET board_status = ?, board_text = ?, board_read_at = ? WHERE id = ?",
+        (status, text if status == "read" else None, utc_now() if status != "pending" else None, photo_id),
+    )
+
+
 def delete_photo(db: Database, media, photo_id: str) -> None:
     photo = photo_by_id(db, photo_id)
     if photo is None:
@@ -960,6 +972,9 @@ def serialize_photo(photo: dict, placed: dict | None = None) -> dict:
         "caption": photo["caption"],
         "imageAssetId": photo["asset_id"],
         "imageUrl": f"/v1/media/{photo['asset_id']}",
+        # The words an AI found on the board. None until it has been read. Shown as text, never as code.
+        "boardStatus": photo.get("board_status"),
+        "boardText": photo.get("board_text"),
     }
 
 

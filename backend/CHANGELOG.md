@@ -1,5 +1,13 @@
 # Lectio backend changelog
 
+## 2026-11-30 (Africa/Lagos) - AI helpers on free tiers
+
+- `GEMINI_API_KEY` (or `GOOGLE_API_KEY`) turns on reading board photos with Google Gemini (`GEMINI_MODEL`, default `gemini-2.5-flash`). New photos are read in the background; `POST /v1/photos/{photoId}/read` reads again. Photos show `boardStatus` (`pending`, `read`, `unreadable`, `failed` or null) and `boardText`. Schema version 11.
+- `GROQ_API_KEY` handling is unchanged. Retries now give up at once, with a plain message and code `provider_rate_limited`, when the provider asks for more than 90 seconds, instead of waiting out a used-up daily allowance.
+- `GET /v1/ai/status` reports which helpers are on, as yes or no.
+- Missing keys: photos still upload, and lessons stop with `provider_not_configured` without losing anything.
+- New tests in `tests/test_ai_providers.py` (mocked Groq and Gemini).
+
 ## 2026-11-30 (Africa/Lagos) - recordings without a cap
 
 - Anyone in a class can add a recording to a lesson. The limit of 3 recordings (`LECTIO_MAX_RECORDINGS`, `recording_limit`) is removed.
