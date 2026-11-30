@@ -21,7 +21,7 @@ from starlette.exceptions import HTTPException as StarletteHTTPException
 
 from . import accounts, graphsense
 from . import photos as photos_mod
-from . import audio, exporter, review, storage, store
+from . import audio, exporter, retention, review, storage, store
 from .audio import DecodeError
 from .auth import AuthError, AuthUnavailable, SupabaseAuth
 from .config import Settings, load_settings
@@ -450,6 +450,10 @@ def create_app(
     @asynccontextmanager
     async def lifespan(app: FastAPI):
         runner.start()
+        try:
+            await run_in_threadpool(retention.sweep_all, db, media, settings)
+        except Exception:
+            logging.getLogger("lectio").warning("recording sweep at start failed", exc_info=True)
         yield
         runner.stop()
         db.close()
@@ -1066,6 +1070,7 @@ def create_app(
     @app.get("/v1/lectures/{lecture_id}")
     def get_lecture(request: Request, lecture_id: str):
         cls, lecture = _require_lecture(request, lecture_id)
+        _sweep(lecture_id)
         return {"lecture": _lecture_payload(request, lecture, cls["course_code"])}
 
     @app.delete("/v1/lectures/{lecture_id}", status_code=204)
@@ -1118,9 +1123,8 @@ def create_app(
                     raise AppError(404, "not_found", "Lecture not found.")
                 if _lecture_processing(db, lecture):
                     raise AppError(409, "lecture_processing", "This lecture is already being processed.")
-                recs = store.recordings_for(db, lecture_id)
-                if len(recs) >= settings.max_recordings:
-                    raise AppError(400, "recording_limit", _recording_limit_message())
+                if _lecture_bytes(lecture_id) + size > settings.lecture_storage_bytes:
+                    raise AppError(400, "lecture_storage_full", _storage_full_message())
                 store.add_asset(db, asset_id, cls["id"], lecture_id, "recording", mime, rel, size)
                 rec = store.add_recording(
                     db, lecture_id, uploaded_by, file_name, mime, round(duration, 3), size, asset_id, started_at
@@ -1132,14 +1136,40 @@ def create_app(
                 media.delete(rel)
             raise
 
-    def _recording_limit_message() -> str:
-        return f"This lecture already has the maximum of {settings.max_recordings} recordings."
+    def _storage_full_message() -> str:
+        return (
+            "This lecture already has as many recordings stored as it can hold for now. "
+            "Lectio keeps the clearest ones and frees up room once the notes are published."
+        )
 
-    def _guard_new_recording(lecture: dict, lecture_id: str) -> None:
+    def _lecture_bytes(lecture_id: str, include_open_uploads: bool = False) -> int:
+        row = db.execute(
+            "SELECT COALESCE(SUM(size_bytes), 0) AS n FROM recordings WHERE lecture_id = ? AND discarded_at IS NULL",
+            (lecture_id,),
+        ).fetchone()
+        total = int(row["n"])
+        if include_open_uploads:
+            total += sum(session.size_bytes for session in uploads.open_sessions(lecture_id))
+        return total
+
+    def _guard_new_recording(request: Request, lecture: dict, lecture_id: str, size: int = 0) -> None:
+        """Anyone in the class may add a recording. These limits only protect storage."""
         if _lecture_processing(db, lecture):
             raise AppError(409, "lecture_processing", "This lecture is already being processed.")
-        if len(store.recordings_for(db, lecture_id)) >= settings.max_recordings:
-            raise AppError(400, "recording_limit", _recording_limit_message())
+        if _lecture_bytes(lecture_id, include_open_uploads=True) + size > settings.lecture_storage_bytes:
+            raise AppError(400, "lecture_storage_full", _storage_full_message())
+        wait = limiter.hit(f"lecture-upload:{lecture_id}", settings.lecture_upload_rate, settings.lecture_upload_window_sec)
+        if wait is not None:
+            raise AppError(
+                429, "rate_limited", "This lecture is getting a lot of recordings at once. Wait a few minutes and try again.",
+                retryable=True, headers={"Retry-After": str(wait)},
+            )
+
+    def _sweep(lecture_id: str) -> None:
+        try:
+            retention.sweep_lecture(db, media, settings, lecture_id)
+        except Exception:  # tidying up must never break a read
+            logging.getLogger("lectio").warning("recording sweep failed for %s", lecture_id, exc_info=True)
 
     @app.post("/v1/lectures/{lecture_id}/recordings", status_code=201)
     async def upload_recording(
@@ -1152,7 +1182,8 @@ def create_app(
         cls, lecture = _require_lecture(request, lecture_id)
         started_at = _clean_time(startedAt, "startedAt")
         uploaded_by = _actor(request)["name"] or _clean_text(uploadedBy, "uploadedBy", max_len=80)
-        _guard_new_recording(lecture, lecture_id)
+        declared = request.headers.get("content-length")
+        _guard_new_recording(request, lecture, lecture_id, int(declared) if declared and declared.isdigit() else 0)
         tmp, size, head = await _stream_to_temp(request, file, settings.max_upload_bytes, tmp_dir)
         original_name = _safe_filename(file.filename, "recording")
         rec = await run_in_threadpool(
@@ -1192,9 +1223,12 @@ def create_app(
             raise AppError(
                 400, "file_too_large", f"The file is larger than the {_mb(settings.max_upload_bytes)} MB limit."
             )
-        _guard_new_recording(lecture, lecture_id)
+        _guard_new_recording(request, lecture, lecture_id, size)
         uploads.purge_expired()
-        if uploads.open_sessions_for(lecture_id) >= 2 * settings.max_recordings:
+        open_here = uploads.open_sessions(lecture_id)
+        if len(open_here) >= settings.lecture_open_uploads or sum(
+            1 for session in open_here if session.uploaded_by == uploaded_by
+        ) >= settings.member_open_uploads:
             raise AppError(
                 409, "too_many_uploads", "Too many unfinished uploads for this lecture. Cancel one and try again.",
             )

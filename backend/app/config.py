@@ -82,7 +82,7 @@ class Settings:
     data_dir: Path
     offline_reader_dir: Path
     cors_origins: tuple[str, ...]
-    max_recordings: int
+    keep_recordings: int
     max_upload_bytes: int
     max_duration_sec: int
     groq_api_key: str | None = field(repr=False)
@@ -125,6 +125,15 @@ class Settings:
     rate_window_sec: int = 600
     # Number of trusted proxies in front of the service (Render adds one).
     proxy_hops: int = 1
+    # Anyone in a class may add a recording. Lectio compares them all and keeps the clearest
+    # keep_recordings; the rest are removed from storage once the pick is final and the grace
+    # window has passed. The published pick is never removed.
+    recording_grace_min: int = 1440
+    lecture_storage_bytes: int = 600 * 1024 * 1024
+    lecture_upload_rate: int = 12
+    lecture_upload_window_sec: int = 3600
+    lecture_open_uploads: int = 4
+    member_open_uploads: int = 2
 
     @property
     def auth_enabled(self) -> bool:
@@ -203,7 +212,7 @@ def load_settings(data_dir: Path | None = None) -> Settings:
         data_dir=resolved_data,
         offline_reader_dir=reader,
         cors_origins=origins,
-        max_recordings=_int_env("LECTIO_MAX_RECORDINGS", 3),
+        keep_recordings=max(1, _int_env("LECTIO_KEEP_RECORDINGS", 3)),
         # Per audio file. 150 MB holds about 3 hours at 128 kbps, or far more as browser Opus.
         max_upload_bytes=_int_env("LECTIO_MAX_UPLOAD_BYTES", 150 * 1024 * 1024),
         # 0 means no duration cap. The size cap is the real ceiling.
@@ -236,4 +245,10 @@ def load_settings(data_dir: Path | None = None) -> Settings:
         account_rate_ip=max(1, _int_env("LECTIO_ACCOUNT_RATE_IP", 30)),
         rate_window_sec=max(1, _int_env("LECTIO_RATE_WINDOW_SEC", 600)),
         proxy_hops=max(0, _int_env("LECTIO_PROXY_HOPS", 1)),
+        recording_grace_min=max(0, _int_env("LECTIO_RECORDING_GRACE_MIN", 1440)),
+        lecture_storage_bytes=max(1, _int_env("LECTIO_LECTURE_STORAGE_BYTES", 600 * 1024 * 1024)),
+        lecture_upload_rate=max(1, _int_env("LECTIO_LECTURE_UPLOAD_RATE", 12)),
+        lecture_upload_window_sec=max(1, _int_env("LECTIO_LECTURE_UPLOAD_WINDOW_SEC", 3600)),
+        lecture_open_uploads=max(1, _int_env("LECTIO_LECTURE_OPEN_UPLOADS", 4)),
+        member_open_uploads=max(1, _int_env("LECTIO_MEMBER_OPEN_UPLOADS", 2)),
     )

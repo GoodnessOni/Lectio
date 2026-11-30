@@ -55,15 +55,15 @@ def test_rejects_unsupported_type(client, tmp_path):
     assert response.json()["error"]["code"] == "unsupported_type"
 
 
-def test_rejects_fourth_recording(client, audio_dir):
+def test_anyone_can_add_more_than_three_recordings(client, audio_dir):
     created, lecture = _setup(client)
     token = created["inviteToken"]
-    for _ in range(3):
+    for _ in range(5):
         response = upload_recording(client, token, lecture["id"], audio_dir["clean"])
         assert response.status_code == 201, response.text
-    fourth = upload_recording(client, token, lecture["id"], audio_dir["noisy"])
-    assert fourth.status_code == 400
-    assert fourth.json()["error"]["code"] == "recording_limit"
+    shown = client.get(f"/v1/lectures/{lecture['id']}", headers=auth_headers(token)).json()["lecture"]
+    assert len(shown["recordings"]) == 5
+    assert all(r["contribution"] == "waiting" for r in shown["recordings"])
 
 
 def test_rejects_oversize_file(client, tmp_settings, tmp_path, audio_dir):

@@ -273,11 +273,11 @@ def test_progress_follows_the_account_to_a_new_phone(make_client, fake_supabase)
     assert got[0]["value"] == {"minutes": 12}
 
 
-def test_schema_is_at_version_9(make_client):
+def test_schema_has_the_account_tables(make_client):
     from app.db import SCHEMA_VERSION
 
     client = make_client()
-    assert SCHEMA_VERSION == 9
-    tables = {r["name"] for r in client.app.state.db.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()} if hasattr(client.app.state.db, "execute") else set()
-    if tables:
-        assert {"accounts", "devices", "device_tokens", "member_progress"} <= tables
+    assert SCHEMA_VERSION >= 9
+    db = client.app.state.db
+    for table in ("accounts", "devices", "device_tokens", "member_progress"):
+        assert db.execute(f"SELECT COUNT(*) AS n FROM {table}").fetchone()["n"] == 0

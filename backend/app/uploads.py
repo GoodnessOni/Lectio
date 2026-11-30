@@ -93,6 +93,14 @@ class UploadStore:
                 count += 1
         return count
 
+    def open_sessions(self, lecture_id: str) -> list[UploadSession]:
+        found = []
+        for meta_path in self.root.glob("upl_*.json"):
+            session = self.get(meta_path.stem)
+            if session and session.lecture_id == lecture_id:
+                found.append(session)
+        return found
+
     def discard(self, upload_id: str) -> None:
         if not self.valid_id(upload_id):
             return

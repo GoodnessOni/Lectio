@@ -216,15 +216,14 @@ def test_upload_sessions_are_scoped_to_their_class(client, audio_dir):
     assert client.get("/v1/uploads/..%2F..%2Fetc", headers=auth_headers(token)).status_code == 404
 
 
-def test_cancelled_upload_is_removed_and_recording_limit_applies(client, tmp_settings, audio_dir):
+def test_cancelled_upload_is_removed_and_more_than_three_recordings_are_allowed(client, tmp_settings, audio_dir):
     token, _, lecture = _setup(client)
     upload = _start(client, token, lecture["id"], audio_dir["clean"]).json()["upload"]
     assert client.delete(f"/v1/uploads/{upload['id']}", headers=auth_headers(token)).status_code == 204
     assert client.get(f"/v1/uploads/{upload['id']}", headers=auth_headers(token)).status_code == 404
-    for _ in range(3):
+    for _ in range(4):
         assert upload_recording(client, token, lecture["id"], audio_dir["clean"]).status_code == 201
-    blocked = _start(client, token, lecture["id"], audio_dir["clean"])
-    assert blocked.status_code == 400 and blocked.json()["error"]["code"] == "recording_limit"
+    assert _start(client, token, lecture["id"], audio_dir["clean"]).status_code == 201
 
 
 def test_expired_sessions_are_purged(tmp_settings, tmp_path):

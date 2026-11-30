@@ -341,7 +341,16 @@ def touch_lecture(db: Database, lecture_id: str) -> None:
 
 def recordings_for(db: Database, lecture_id: str) -> list[dict]:
     rows = db.execute(
-        "SELECT * FROM recordings WHERE lecture_id = ? ORDER BY sort_index ASC, created_at ASC",
+        "SELECT * FROM recordings WHERE lecture_id = ? AND discarded_at IS NULL ORDER BY sort_index ASC, created_at ASC",
+        (lecture_id,),
+    ).fetchall()
+    return [dict(r) for r in rows]
+
+
+def retired_recordings_for(db: Database, lecture_id: str) -> list[dict]:
+    """Recordings that were compared and then removed from storage. Only their record is kept."""
+    rows = db.execute(
+        "SELECT * FROM recordings WHERE lecture_id = ? AND discarded_at IS NOT NULL ORDER BY sort_index ASC, created_at ASC",
         (lecture_id,),
     ).fetchall()
     return [dict(r) for r in rows]
@@ -903,6 +912,27 @@ def serialize_recording(rec: dict, published_selection: dict | None) -> dict:
         "selectionReason": reason if selected else None,
         "audioAssetId": rec["asset_id"],
         "audioUrl": f"/v1/media/{rec['asset_id']}",
+        "contribution": recording_contribution(rec, published_selection),
+    }
+
+
+def recording_contribution(rec: dict, published_selection: dict | None) -> str:
+    """What became of a recording: used for the notes, compared to pick the clearest, or still waiting."""
+    if published_selection and published_selection.get("recordingId") == rec["id"]:
+        return "used"
+    if rec.get("quality_json"):
+        return "compared"
+    return "waiting"
+
+
+def serialize_retired_recording(rec: dict) -> dict:
+    return {
+        "id": rec["id"],
+        "uploadedBy": rec["uploaded_by"],
+        "fileName": rec["file_name"],
+        "durationSec": rec["duration_sec"],
+        "contribution": "compared",
+        "removedAt": rec["discarded_at"],
     }
 
 
@@ -1022,6 +1052,7 @@ def serialize_lecture(
         "error": loads(lecture.get("error_json")),
         "job": serialize_job(job),
         "recordings": [serialize_recording(r, published) for r in recs],
+        "retiredRecordings": [serialize_retired_recording(r) for r in retired_recordings_for(db, lecture["id"])],
         "selection": serialize_selection(lecture),
         "cleanup": loads(lecture.get("cleanup_json")),
         "transcript": loads(lecture.get("transcript_json")),
