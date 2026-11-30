@@ -1853,3 +1853,12 @@ select.input { appearance: auto; }
 .update-banner { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 12px 20px; margin: 0 0 24px; padding: 14px 18px; border: 2px solid var(--gold-deep); border-radius: 10px; background: #fbf1d4; color: #3d2a00; font-size: var(--fs-base); line-height: 1.5; }
 .update-banner .button { flex: 0 0 auto; }
 @media (max-width: 420px) { .update-banner .button { width: 100%; } }
+
+/* Board photo placement. */
+.timeline-photo-caption .photo-how, .timeline-photo-caption .photo-related { color: var(--muted); font-size: var(--fs-xs); line-height: 1.5; }
+.photo-edit { margin: 8px 0 0; padding: 0; }
+.photo-edit summary { display: inline-flex; align-items: center; min-height: var(--tap); padding: 0 4px; cursor: pointer; color: var(--gold-deep); font-weight: 700; font-size: var(--fs-sm); text-decoration: underline; text-underline-offset: 3px; }
+.photo-edit summary:focus-visible { outline: 3px solid var(--focus, #1a56db); outline-offset: 2px; }
+.photo-edit-form { display: grid; gap: 12px; margin: 8px 0 4px; padding: 14px; border: 1px solid var(--line-strong); border-radius: 10px; background: var(--white); max-width: 520px; }
+.timeline-unplaced { margin: 30px 0 0; padding: 18px 20px; border: 1px dashed var(--gold-deep); border-radius: 10px; background: #fffaf0; }
+.timeline-unplaced h2 { margin: 0 0 6px; font-size: 22px; }

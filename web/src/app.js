@@ -20,6 +20,8 @@ const state = {
   lessonSubjectId: '',
   review: null,
   flags: [],
+  photoTried: new Set(),
+  startedAtByFile: new WeakMap(),
   flagTarget: null,
   newerRevision: 0,
   versionTimer: null,
@@ -189,7 +191,7 @@ function releaseMediaUrls() {
   state.activeSegmentId = null;
   state.activePhotoId = null;
   for (const url of state.mediaUrls.values()) URL.revokeObjectURL(url);
-  state.mediaUrls.clear();
+  state.mediaUrls.clear(); state.photoTried.clear();
   state.audioElement = null;
 }
 function allRecordings() {
@@ -257,6 +259,7 @@ function render() {
 
   workspace.innerHTML = renderWorkspaceShell(renderViewContent());
   state.audioElement = $('#lecture-audio');
+  if (state.view === 'notes') ensurePhotoImages();
 
   const nextPlayer = state.audioElement;
   if (nextPlayer && previousPlayback) {
@@ -774,11 +777,11 @@ function renderCapture() {
         <div>
           <span class="field-label">Optional board photo</span>
           <div class="form-row">
-            <label><span class="field-label">Timestamp (seconds, mm:ss or h:mm:ss)</span><input class="input" id="photo-time" placeholder="01:00" ${canContribute ? '' : 'disabled'} /></label>
+            <label><span class="field-label">Moment in the lecture (optional)</span><input class="input" id="photo-time" placeholder="Leave empty to place it automatically" ${canContribute ? '' : 'disabled'} /></label>
             <label><span class="field-label">Caption</span><input class="input" id="photo-caption" placeholder="Equation or diagram" ${canContribute ? '' : 'disabled'} /></label>
           </div>
-          <label class="upload-button" style="margin-top:12px;display:inline-flex">Choose photo <input id="photo-upload" type="file" accept="image/jpeg,image/png,image/webp" disabled /></label>
-          <p class="microcopy" style="margin-top:8px">JPEG, PNG or WebP, up to 20 MB. Add the moment shown in the lecture. Lectio does not guess photo timestamps.</p>
+          <label class="upload-button" style="margin-top:12px;display:inline-flex">Choose photos <input id="photo-upload" type="file" multiple accept="image/jpeg,image/png,image/webp" disabled /></label>
+          <p class="microcopy" style="margin-top:8px">JPEG, PNG or WebP, up to 20 MB each. Lectio places a photo from when it was taken, using a recording made on a phone or in this app. If it cannot tell, it leaves the photo unplaced and asks you for the moment. It never guesses. A photo sent through a messaging app often loses its time, so type the moment for those.</p>
         </div>
         <div>
           <span class="field-label">Processing</span>
@@ -792,7 +795,7 @@ function renderCapture() {
         <div class="section-title"><div><h2>Recordings <span class="count-note">${recordings.length}/3</span></h2><p>Listen before accepting the suggested recording.</p></div></div>
         <div class="recording-list">${recordings.map(renderRecordingItem).join('') || '<p class="microcopy">No recordings yet. Upload one to begin.</p>'}</div>
         ${state.lecture.selection ? `<div class="warning-line" style="margin-top:18px">${esc(state.lecture.selection.explanation || 'The backend selected a recording using audio heuristics. Listen and override if needed.')}</div>` : ''}
-        ${photos.length ? `<div style="margin-top:30px"><span class="field-label">Board photos (${photos.length})</span>${photos.map((photo) => `<p class="microcopy">${esc(photo.fileName)}. ${formatTime(photo.timestampSec)}. ${esc(photo.caption || 'No caption')}</p>`).join('')}</div>` : ''}
+        ${photos.length ? `<div style="margin-top:30px"><span class="field-label">Board photos (${photos.length})</span>${photos.map((photo) => `<p class="microcopy">${esc(photo.fileName)}. ${photo.timestampSec == null ? 'Not placed yet' : formatTime(photo.timestampSec)}. ${esc(photo.caption || 'No caption')}</p>`).join('')}</div>` : ''}
       </aside>
     </div>`;
 }
@@ -813,7 +816,8 @@ function renderEvidenceTimeline() {
   };
 
   for (const segment of segments) ensureMoment(segment.startSec).segments.push(segment);
-  for (const photo of photos) ensureMoment(photo.timestampSec).photos.push(photo);
+  const unplacedPhotos = photos.filter((photo) => photo.timestampSec == null);
+  for (const photo of photos) if (photo.timestampSec != null) ensureMoment(photo.timestampSec).photos.push(photo);
 
   for (const note of notes) {
     const sourceIds = Array.isArray(note.sourceSegmentIds) ? note.sourceSegmentIds : [];
@@ -822,7 +826,7 @@ function renderEvidenceTimeline() {
     else notesWithoutSource.push(note);
   }
 
-  if (!moments.size && !notesWithoutSource.length) {
+  if (!moments.size && !notesWithoutSource.length && !unplacedPhotos.length) {
     return `<div class="empty-state"><h2>The lecture timeline is not ready yet.</h2><p>After this lecture is processed, its transcript, source-linked notes and board photos will appear here in chronological order.</p></div>`;
   }
 
@@ -846,16 +850,7 @@ function renderEvidenceTimeline() {
       return `<section class="timeline-note"><h2>${esc(note.heading)}</h2><p>${esc(note.body)}</p>${steps}<div class="timeline-note-sources">${sourceButtons}</div>${renderNoteFlag(note)}</section>`;
     }).join('');
 
-    const photoHtml = moment.photos.map((photo) => {
-      const url = state.mediaUrls.get(photo.id);
-      const active = state.activePhotoId === photo.id;
-      return `<figure class="timeline-photo ${active ? 'active' : ''}" id="timeline-photo-${esc(photo.id)}">
-        <button class="timeline-photo-open" type="button" data-action="photo-source" data-photo="${esc(photo.id)}"><span class="sr-only">Open board photo and play lecture from ${formatTime(photo.timestampSec)}. </span>
-          ${url ? `<img src="${url}" alt="${esc(photo.caption || photo.fileName)}" loading="lazy"/>` : `<span class="timeline-photo-placeholder">Open board photo</span>`}
-          <span class="timeline-photo-caption"><strong>${esc(photo.caption || photo.fileName)}</strong><small>${formatTime(photo.timestampSec)} · Board photo</small></span>
-        </button>
-      </figure>`;
-    }).join('');
+    const photoHtml = moment.photos.map(renderTimelinePhoto).join('');
 
     return `<article class="lecture-moment">
       <time class="lecture-moment-time">${formatTime(moment.at)}</time>
@@ -864,7 +859,8 @@ function renderEvidenceTimeline() {
   }).join('');
 
   const unlinked = notesWithoutSource.length ? `<section class="timeline-unlinked"><h2>Additional notes</h2>${notesWithoutSource.map((note) => `<article class="timeline-note"><h2>${esc(note.heading)}</h2><p>${esc(note.body)}</p>${Array.isArray(note.steps) && note.steps.length ? `<ol>${note.steps.map((step) => `<li>${esc(step)}</li>`).join('')}</ol>` : ''}</article>`).join('')}</section>` : '';
-  return `<div class="lecture-timeline">${timeline}${unlinked}</div>`;
+  const unplaced = unplacedPhotos.length ? `<section class="timeline-unplaced" aria-labelledby="unplaced-heading"><h2 id="unplaced-heading">Photos not placed yet (${unplacedPhotos.length})</h2><p class="microcopy">Lectio could not tell when these were taken, so it has not guessed. ${unplacedPhotos.some(canManagePhoto) ? 'Set the moment for each one.' : 'The person who added them, or an editor, can set the moment.'}</p>${unplacedPhotos.map(renderTimelinePhoto).join('')}</section>` : '';
+  return `<div class="lecture-timeline">${timeline}${unplaced}${unlinked}</div>`;
 }
 function renderNotes() {
   const status = `<span class="status-label ${statusClass(state.lecture.status)}">${esc(statusText())}</span>`;
@@ -1273,7 +1269,8 @@ async function uploadAudioChunked(file) {
   }
   setUploadStatus('Upload received. Checking the audio...');
   try {
-    const done = await apiRequest(`${uploadPath}/complete`, { method: 'POST' });
+    const startedIso = state.startedAtByFile.get(file);
+    const done = await apiRequest(`${uploadPath}/complete`, { method: 'POST', ...(startedIso ? { headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ startedAt: startedIso }) } : {}) });
     return done.recording;
   } finally {
     localStorage.removeItem(key);
@@ -1293,6 +1290,7 @@ async function addAudioFile(file, duration) {
       const form = new FormData();
       form.append('file', file, file.name);
       form.append('uploadedBy', state.memberName);
+      const startedIso = state.startedAtByFile.get(file); if (startedIso) form.append('startedAt', startedIso);
       recording = (await apiRequest(`/v1/lectures/${encodeURIComponent(state.lecture.id)}/recordings`, { method:'POST', body:form })).recording;
     }
     state.lecture.recordings = [...state.lecture.recordings, recording];
@@ -1306,28 +1304,154 @@ async function addAudioFile(file, duration) {
     throw error;
   }
 }
-async function addPhotoFile(file) {
-  if (!file) return;
+function parseMoment(value) {
+  const text = String(value || '').trim();
+  let seconds;
+  if (/^\d+(\.\d+)?$/.test(text)) seconds = Number(text);
+  else if (/^\d+:\d{2}:\d{2}$/.test(text)) { const [h,m,sec] = text.split(':').map(Number); if (m >= 60 || sec >= 60) throw new Error('In h:mm:ss format, minutes and seconds must be below 60.'); seconds = h * 3600 + m * 60 + sec; }
+  else if (/^\d+:\d{2}$/.test(text)) { const [m,s2] = text.split(':').map(Number); if (s2 >= 60) throw new Error('In mm:ss format, seconds must be below 60.'); seconds = m * 60 + s2; }
+  else throw new Error('Moment must be seconds, mm:ss or h:mm:ss.');
+  if (!Number.isFinite(seconds) || seconds < 0) throw new Error('The moment must be 0 or more.');
+  return seconds;
+}
+async function addPhotoFile(file, momentText) {
+  if (!file) return null;
   if (!isApiMode()) throw new Error('Join a connected class before adding board photos. This class is not connected.');
   if (!$('#consent-check')?.checked) throw new Error('Confirm that you have permission to share the recording and photo first.');
-  if (!['image/jpeg','image/png','image/webp'].includes(file.type)) throw new Error('Use a JPEG, PNG or WebP photo.');
-  if (file.size > MAX_PHOTO_BYTES) throw new Error(`This photo is ${formatBytes(file.size)}. The limit is ${formatBytes(MAX_PHOTO_BYTES)}.`);
-  const timeValue = $('#photo-time').value.trim();
-  if (!timeValue) throw new Error('Add a photo timestamp in seconds, mm:ss or h:mm:ss.');
-  let timestampSec;
-  if (/^\d+(\.\d+)?$/.test(timeValue)) timestampSec = Number(timeValue);
-  else if (/^\d+:\d{2}:\d{2}$/.test(timeValue)) { const [h,m,sec] = timeValue.split(':').map(Number); if (m >= 60 || sec >= 60) throw new Error('In h:mm:ss format, minutes and seconds must be below 60.'); timestampSec = h * 3600 + m * 60 + sec; }
-  else if (/^\d+:\d{2}$/.test(timeValue)) { const [m,s] = timeValue.split(':').map(Number); if (s >= 60) throw new Error('In mm:ss format, seconds must be below 60.'); timestampSec = m * 60 + s; }
-  else throw new Error('Timestamp must be seconds, mm:ss or h:mm:ss.');
-  if (!Number.isFinite(timestampSec) || timestampSec < 0) throw new Error('Photo timestamp must be 0 or more.');
+  if (!['image/jpeg','image/png','image/webp'].includes(file.type)) throw new Error(`${file.name} is not a JPEG, PNG or WebP photo.`);
+  if (file.size > MAX_PHOTO_BYTES) throw new Error(`${file.name} is ${formatBytes(file.size)}. The limit is ${formatBytes(MAX_PHOTO_BYTES)}.`);
   const form = new FormData();
   form.append('file', file, file.name);
-  form.append('timestampSec', String(timestampSec));
-  form.append('caption', $('#photo-caption').value.trim());
+  if (momentText) form.append('timestampSec', String(parseMoment(momentText)));
+  if (file.lastModified) form.append('capturedAt', new Date(file.lastModified).toISOString());
+  form.append('tzOffsetMinutes', String(-new Date().getTimezoneOffset()));
+  form.append('caption', $('#photo-caption')?.value.trim() || '');
   const response = await apiRequest(`/v1/lectures/${encodeURIComponent(state.lecture.id)}/photos`, { method:'POST', body:form });
-  state.lecture.photos = [...(state.lecture.photos || []), response.photo];
+  state.lecture.photos = sortPhotos([...(state.lecture.photos || []), response.photo]);
+  return response.photo;
+}
+async function addPhotoFiles(files) {
+  const list = [...files];
+  const momentText = $('#photo-time')?.value.trim() || '';
+  if (list.length > 1 && momentText) throw new Error('Leave the moment empty when you choose several photos. Lectio places each one from when it was taken.');
+  if (momentText) parseMoment(momentText);
+  const added = [];
+  const failed = [];
+  for (const file of list) {
+    try { added.push(await addPhotoFile(file, momentText)); }
+    catch (error) { failed.push(`${file.name}: ${error.message}`); }
+  }
   render();
-  toast('Board photo added to the class.');
+  const unplaced = added.filter((photo) => photo.placement === 'unplaced').length;
+  const parts = [];
+  if (added.length) parts.push(`${added.length === 1 ? 'Board photo' : `${added.length} board photos`} added.`);
+  if (unplaced) parts.push(`${unplaced === 1 ? 'One needs' : `${unplaced} need`} a moment: open the lesson notes to set it.`);
+  if (failed.length) parts.push(failed[0] + (failed.length > 1 ? ` (and ${failed.length - 1} more)` : ''));
+  toast(parts.join(' '));
+}
+function sortPhotos(list) {
+  return [...list].sort((a, b) => (a.timestampSec == null) - (b.timestampSec == null) || (a.timestampSec || 0) - (b.timestampSec || 0));
+}
+const PHOTO_REASONS = {
+  no_time: 'Lectio does not know when this photo was taken.',
+  no_recording_start: 'No recording of this lecture has a start time yet.',
+  outside_recording: 'This photo was taken outside the time of the recording.'
+};
+function photoPlacementText(photo) {
+  if (photo.placement === 'manual') return 'The moment was set by hand.';
+  if (photo.placement === 'matched') return photo.placedBy === 'exif' ? 'Placed from the time stored in the photo.' : 'Placed from when the file was made.';
+  return PHOTO_REASONS[photo.unplacedReason] || 'This photo is not placed yet.';
+}
+function canManagePhoto(photo) {
+  return canPublish() || (Boolean(photo.uploadedBy) && photo.uploadedBy === state.memberName);
+}
+function renderPhotoManage(photo) {
+  if (!isApiMode() || photo.blob || !canManagePhoto(photo)) return '';
+  const id = esc(photo.id);
+  const unplaced = photo.placement === 'unplaced';
+  return `<details class="photo-edit" ${unplaced ? 'open' : ''}>
+    <summary>${unplaced ? 'Set the moment' : 'Change this photo'}<span class="sr-only">: ${esc(photo.caption || photo.fileName)}</span></summary>
+    <form class="photo-edit-form" data-photo="${id}">
+      <label><span class="field-label">Moment (mm:ss or h:mm:ss)</span><input class="input" id="photo-moment-${id}" inputmode="numeric" autocomplete="off" value="${photo.timestampSec == null ? '' : esc(formatTime(photo.timestampSec))}" placeholder="12:40" /></label>
+      <label><span class="field-label">Caption</span><input class="input" id="photo-recaption-${id}" maxlength="300" value="${esc(photo.caption || '')}" /></label>
+      <div class="record-row">
+        <button class="button button-gold button-small" type="submit">Save</button>
+        ${photo.placement === 'manual' && photo.capturedAt ? `<button class="button button-quiet button-small" type="button" data-action="photo-auto" data-photo="${id}">Use the time it was taken</button>` : ''}
+        <button class="button button-quiet button-small" type="button" data-action="photo-remove" data-photo="${id}">Remove photo</button>
+      </div>
+      <p class="microcopy" id="photo-edit-status-${id}" role="status" aria-live="polite"></p>
+    </form>
+  </details>`;
+}
+function renderTimelinePhoto(photo) {
+  const url = state.mediaUrls.get(photo.id);
+  const active = state.activePhotoId === photo.id;
+  const where = photo.timestampSec == null ? 'Not placed yet' : `${formatTime(photo.timestampSec)} · Board photo`;
+  const related = photo.relatedNoteHeading ? `<small class="photo-related">Related note: ${esc(photo.relatedNoteHeading)}</small>` : '';
+  const how = `<small class="photo-how">${esc(photoPlacementText(photo))}</small>`;
+  const openLabel = photo.timestampSec == null ? 'Open board photo.' : `Open board photo and play lecture from ${formatTime(photo.timestampSec)}.`;
+  return `<figure class="timeline-photo ${active ? 'active' : ''}" id="timeline-photo-${esc(photo.id)}">
+    <button class="timeline-photo-open" type="button" data-action="photo-source" data-photo="${esc(photo.id)}"><span class="sr-only">${openLabel} </span>
+      ${url ? `<img src="${url}" alt="${esc(photo.caption || photo.fileName)}" loading="lazy"/>` : `<span class="timeline-photo-placeholder">Open board photo</span>`}
+      <span class="timeline-photo-caption"><strong>${esc(photo.caption || photo.fileName)}</strong><small>${where}</small>${how}${related}</span>
+    </button>
+    ${renderPhotoManage(photo)}
+  </figure>`;
+}
+// Photos load their picture quietly as the timeline opens, without redrawing the page.
+async function ensurePhotoImages() {
+  if (!isApiMode() || !state.lecture) return;
+  const todo = (state.lecture.photos || []).filter((photo) => !photo.blob && !state.mediaUrls.has(photo.id) && !state.photoTried.has(photo.id)).slice(0, 24);
+  for (const photo of todo) {
+    state.photoTried.add(photo.id);
+    try {
+      const url = await apiMedia(photo.imageAssetId);
+      state.mediaUrls.set(photo.id, url);
+      const holder = document.querySelector(`#timeline-photo-${CSS.escape(photo.id)} .timeline-photo-placeholder`);
+      if (holder) {
+        const img = document.createElement('img');
+        img.src = url; img.alt = photo.caption || photo.fileName; img.loading = 'lazy';
+        holder.replaceWith(img);
+      }
+    } catch { /* the placeholder stays and can still be opened */ }
+  }
+}
+async function savePhotoEdit(photoId) {
+  const status = document.getElementById(`photo-edit-status-${photoId}`);
+  const say = (message) => { if (status) status.textContent = message; };
+  try {
+    const moment = document.getElementById(`photo-moment-${photoId}`).value.trim();
+    const caption = document.getElementById(`photo-recaption-${photoId}`).value.trim();
+    const photo = (state.lecture.photos || []).find((item) => item.id === photoId);
+    const body = { caption };
+    if (moment) body.timestampSec = parseMoment(moment);
+    else if (photo.placement === 'manual') throw new Error('Type a moment, or use the time it was taken.');
+    const data = await apiRequest(`/v1/photos/${encodeURIComponent(photoId)}`, { method:'PATCH', headers:{'Content-Type':'application/json'}, body:JSON.stringify(body) });
+    replacePhoto(data.photo);
+    state.focusSelector = `#timeline-photo-${CSS.escape(photoId)} .timeline-photo-open`;
+    render(); toast('Photo updated.');
+  } catch (error) { say(error.message); }
+}
+async function photoAuto(photoId) {
+  try {
+    const data = await apiRequest(`/v1/photos/${encodeURIComponent(photoId)}`, { method:'PATCH', headers:{'Content-Type':'application/json'}, body:JSON.stringify({ timestampSec: null }) });
+    replacePhoto(data.photo);
+    render();
+    toast(data.photo.placement === 'matched' ? 'Photo placed from when it was taken.' : 'Photo returned to automatic placement, but it could not be matched.');
+  } catch (error) { toast(error.message); }
+}
+async function removePhoto(photoId) {
+  if (!window.confirm('Remove this photo from the lesson for everyone?')) return;
+  try {
+    await apiRequest(`/v1/photos/${encodeURIComponent(photoId)}`, { method:'DELETE' });
+    const url = state.mediaUrls.get(photoId); if (url) { URL.revokeObjectURL(url); state.mediaUrls.delete(photoId); }
+    state.lecture.photos = (state.lecture.photos || []).filter((item) => item.id !== photoId);
+    state.focusSelector = '#workspace-view h1';
+    render(); toast('Photo removed.');
+  } catch (error) { toast(error.message); }
+}
+function replacePhoto(photo) {
+  state.lecture.photos = sortPhotos((state.lecture.photos || []).map((item) => item.id === photo.id ? photo : item));
 }
 function startRecording() {
   if (!isApiMode()) return toast('Join a connected class before recording. This class is not connected.');
@@ -1355,11 +1479,13 @@ function startRecording() {
       state.recordElapsedTimer = null;
       releaseWakeLock();
       const duration = (Date.now() - state.recordStartedAt) / 1000;
+      const startedIso = new Date(state.recordStartedAt).toISOString();
       const blob = new Blob(chunks, { type: recorder.mimeType || mimeType });
       state.recording = null;
       if (blob.size > MAX_AUDIO_BYTES) { render(); return toast(`The recording is ${formatBytes(blob.size)}, over the ${formatBytes(MAX_AUDIO_BYTES)} limit.`); }
       const ext = (blob.type.includes('mp4') ? 'm4a' : blob.type.includes('ogg') ? 'ogg' : 'webm');
       const file = new File([blob], `lectio-recording-${new Date().toISOString().replace(/[:.]/g,'-')}.${ext}`, { type:blob.type });
+      state.startedAtByFile.set(file, startedIso);
       try { await addAudioFile(file, duration); } catch (error) { toast(error.message); }
     };
     state.recording = recorder;
@@ -1514,6 +1640,7 @@ async function activatePhoto(photoId) {
     } catch (error) { render(); return toast(error.message); }
   }
   render();
+  if (photo.timestampSec == null) { setTimeout(() => document.getElementById(`timeline-photo-${CSS.escape(photoId)}`)?.scrollIntoView({ behavior:'smooth', block:'center' }), 40); return; }
   try { await loadLectureAudio({ seekTo: photo.timestampSec, play:true }); }
   catch (error) { if (photo.timestampSec != null) toast(`Photo opened. ${error.message}`); }
   setTimeout(() => document.getElementById(`timeline-photo-${photoId}`)?.scrollIntoView({ behavior:'smooth', block:'center' }), 40);
@@ -1784,6 +1911,8 @@ document.addEventListener('click', async (event) => {
     }
     else if (action === 'flag-resolve') await resolveFlag(actionNode.dataset.flagId, actionNode.dataset.outcome);
     else if (action === 'load-newer') await loadNewerVersion();
+    else if (action === 'photo-auto') await photoAuto(actionNode.dataset.photo);
+    else if (action === 'photo-remove') await removePhoto(actionNode.dataset.photo);
     else if (action === 'marker-add') addMarker(actionNode.dataset.segment);
     else if (action === 'marker-remove') removeMarker(actionNode.dataset.markerId);
     else if (action === 'review-publish') await publishReview();
@@ -1825,6 +1954,7 @@ document.addEventListener('submit', async (event) => {
   if (event.target.id === 'lecture-form') { event.preventDefault(); await createLecture(); }
   if (event.target.id === 'subject-form') { event.preventDefault(); await createSubject(); }
   if (event.target.id === 'flag-form') { event.preventDefault(); await createFlag(); }
+  if (event.target.classList?.contains('photo-edit-form')) { event.preventDefault(); await savePhotoEdit(event.target.dataset.photo); }
 });
 document.addEventListener('change', async (event) => {
   if (event.target.id === 'audio-upload') {
@@ -1835,13 +1965,13 @@ document.addEventListener('change', async (event) => {
     event.target.value = '';
   }
   if (event.target.id === 'photo-upload') {
-    const file = event.target.files?.[0]; if (!file) return;
+    const files = [...(event.target.files || [])]; if (!files.length) return;
     if (!$('#consent-check')?.checked) {
       toast('Please confirm permission before uploading.');
       event.target.value = '';
       return;
     }
-    try { await addPhotoFile(file); } catch (error) { toast(error.message); }
+    try { await addPhotoFiles(files); } catch (error) { toast(error.message); }
     event.target.value = '';
   }
   if (event.target.dataset?.markerNote) {
