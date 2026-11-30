@@ -91,7 +91,7 @@ class Settings:
     groq_timeout_sec: float
     duration_tolerance_sec: float
     gemini_api_key: str | None = field(repr=False, default=None)
-    gemini_model: str = "gemini-2.5-flash"
+    gemini_model: str = "gemini-3.5-flash-lite"
     gemini_timeout_sec: float = 60.0
     max_photo_bytes: int = 20 * 1024 * 1024
     max_chunk_bytes: int = 8 * 1024 * 1024
@@ -227,10 +227,10 @@ def load_settings(data_dir: Path | None = None) -> Settings:
         groq_transcribe_model=os.environ.get(
             "GROQ_TRANSCRIBE_MODEL", "whisper-large-v3-turbo"
         ),
-        groq_chat_model=os.environ.get("GROQ_CHAT_MODEL", "llama-3.3-70b-versatile"),
+        groq_chat_model=os.environ.get("GROQ_CHAT_MODEL", "openai/gpt-oss-120b"),
         groq_timeout_sec=float(os.environ.get("GROQ_TIMEOUT_SEC", "120")),
         gemini_api_key=gemini_key,
-        gemini_model=_clean_env("GEMINI_MODEL") or "gemini-2.5-flash",
+        gemini_model=_clean_env("GEMINI_MODEL") or "gemini-3.5-flash-lite",
         gemini_timeout_sec=float(os.environ.get("GEMINI_TIMEOUT_SEC", "60")),
         duration_tolerance_sec=float(os.environ.get("LECTIO_DURATION_TOLERANCE_SEC", "1.0")),
         max_photo_bytes=_int_env("LECTIO_MAX_PHOTO_BYTES", 20 * 1024 * 1024),

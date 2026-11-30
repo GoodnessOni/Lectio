@@ -40,9 +40,9 @@ Both are optional. Without a key the rest of Lectio works; only the step that ne
 | Variable | What it does |
 | --- | --- |
 | `GROQ_API_KEY` | Turns on transcription (Whisper large v3 turbo) and note and question writing. Without it, processing a lesson stops with `provider_not_configured` and the recordings stay safe. |
-| `GROQ_TRANSCRIBE_MODEL`, `GROQ_CHAT_MODEL`, `GROQ_TIMEOUT_SEC` | Model names and the wait per call. Defaults `whisper-large-v3-turbo`, `llama-3.3-70b-versatile`, 120. |
+| `GROQ_TRANSCRIBE_MODEL`, `GROQ_CHAT_MODEL`, `GROQ_TIMEOUT_SEC` | Model names and the wait per call. Defaults `whisper-large-v3-turbo`, `openai/gpt-oss-120b`, 120. |
 | `GEMINI_API_KEY` | Turns on reading board photos. `GOOGLE_API_KEY` is accepted as another name. Without it photos upload and place as before, with no text read from them. |
-| `GEMINI_MODEL`, `GEMINI_TIMEOUT_SEC` | Defaults `gemini-2.5-flash` and 60. |
+| `GEMINI_MODEL`, `GEMINI_TIMEOUT_SEC` | Defaults `gemini-3.5-flash-lite` and 60. |
 | `LECTIO_TRANSCRIBE_CHUNK_SEC` | Length of each piece of a long recording, default 600. |
 
 How it behaves on the free tiers:

@@ -93,7 +93,7 @@ class GeminiBoardReader:
     def __init__(
         self,
         api_key: str,
-        model: str = "gemini-2.5-flash",
+        model: str = "gemini-3.5-flash-lite",
         timeout_sec: float = 60.0,
         max_attempts: int = 4,
         sleep=time.sleep,
