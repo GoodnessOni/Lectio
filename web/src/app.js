@@ -1,4 +1,5 @@
 import { initPwa, pwaState, onPwaChange, promptInstall, applyUpdate, dismissUpdate, checkForUpdate, launchedAsApp } from './pwa.js';
+import * as acct from './account.js';
 import { inviteUrl, shareMessage, whatsappUrl, parseInvite, qrSvg, qrPngBlob } from './share.js';
 const $ = (selector, root = document) => root.querySelector(selector);
 const $$ = (selector, root = document) => [...root.querySelectorAll(selector)];
@@ -23,6 +24,10 @@ const state = {
   memberName: localStorage.getItem(STORE.name) || '',
   token: localStorage.getItem(STORE.token) || '',
   memberToken: localStorage.getItem(STORE.memberToken) || '',
+  me: null,
+  auth: { config: null, account: acct.loadAccount(localStorage), token: '', busy: '', error: '', notice: '', restored: null, devices: null, limit: null, maxDevices: 3, confirmRemove: '' },
+  progress: new Map(),
+  progressLoaded: '',
   role: 'member',
   courses: [],
   courseEdit: null,
@@ -105,14 +110,17 @@ async function apiRequest(path, options = {}) {
   if (!response.ok) {
     let message = `Lectio could not complete that request. Check your connection and try again.`;
     let code = 'request_failed';
+    let details = null;
     try {
       const body = await response.json();
+      details = body?.error?.details || null;
       message = body?.error?.message || message;
       code = body?.error?.code || code;
     } catch { /* response did not contain JSON */ }
     const err = new Error(message);
     err.code = code;
     err.status = response.status;
+    err.details = details;
     throw err;
   }
   if (response.status === 204) return null;
@@ -172,6 +180,7 @@ function applyClassData(data) {
   state.courses = data.courses || data.subjects || [];
   state.remoteLectures = data.lectures || [];
   state.role = data.me?.role || 'member';
+  state.me = data.me || null;
   if (state.classInfo?.inviteToken) state.token = state.classInfo.inviteToken;
 }
 function saveMember(member) {
@@ -186,6 +195,7 @@ function setView(view) {
   if (state.recording && view !== 'capture') stopRecording();
   if (!['notes','capture','quiz','offline','review'].includes(view)) $('#lecture-audio')?.pause();
   if ((view === 'people' || view === 'review') && !canPublish()) view = 'workspace';
+  if (view === 'account' && !authOn()) view = state.classInfo ? 'workspace' : 'welcome';
   if ((view === 'review') !== (state.view === 'review') && state.audioObjectUrl) {
     // The review plays the draft's recording, which can differ from the published one.
     URL.revokeObjectURL(state.audioObjectUrl);
@@ -322,7 +332,7 @@ function renderWelcome() {
   const body = opening
     ? `<p class="welcome-note" role="status">Opening your class...</p>`
     : (isApiMode()
-      ? `<div class="welcome-actions"><button type="button" class="button button-gold" data-action="start-join">Join a class <span>↗</span></button><button type="button" class="button button-quiet" data-action="start-create">Create a class <span>＋</span></button></div><p class="welcome-note">Use your class invitation, or create a class for your student group. There is no separate account signup.</p>`
+      ? `<div class="welcome-actions"><button type="button" class="button button-gold" data-action="start-join">Join a class <span>↗</span></button><button type="button" class="button button-quiet" data-action="start-create">Create a class <span>＋</span></button></div>${authOn() && !state.auth.account ? '<button type="button" class="inline-link welcome-restore" data-action="account-signin" data-intent="restore">New phone? Restore my classes</button>' : ''}<p class="welcome-note">Use your class invitation, or create a class for your student group. There is no separate account signup.</p>`
       : `<p class="welcome-note">The shared class service is not connected at this address yet.</p><div class="welcome-actions"><button type="button" class="button button-quiet" data-action="modal-settings">Connection details</button></div>`);
   return `<section class="workspace-main welcome-main"><div class="welcome-card"><p class="eyebrow">LECTIO</p><h1>${opening ? 'Welcome back' : 'Open your class'}</h1>${body}<button type="button" class="inline-link welcome-about" data-action="about">About Lectio</button></div></section>`;
 }
@@ -332,6 +342,7 @@ function renderWorkspaceShell(content) {
   ];
   if (canPublish() && (state.lecture?.review?.available || state.view === 'review')) nav.splice(3, 0, ['review', 'Review draft']);
   if (canPublish()) nav.push(['people','People and roles']);
+  if (authOn()) nav.push(['account','Account']);
   const courseLabel = state.classInfo?.name || state.classInfo?.title || 'Your class';
   return `
     <div class="workspace-rail">
@@ -353,6 +364,7 @@ function renderViewContent() {
   if (state.view === 'quiz') return state.lecture ? renderQuiz() : renderNoLecture('Practice questions');
   if (state.view === 'offline') return state.lecture ? renderOffline() : renderNoLecture('Offline study pack');
   if (state.view === 'settings') return renderSettings();
+  if (state.view === 'account') return renderAccount();
   if (state.view === 'people') return renderPeople();
   if (state.view === 'review') return state.lecture ? renderReview() : renderNoLecture('Review before publishing');
   return renderOverview();
@@ -441,6 +453,7 @@ function renderOverview() {
     ? `<span class="note-heading">Class invitation</span><p>Send the invitation by WhatsApp, copy the link, or show a QR code. They join as members and can record and study straight away. You can give a classmate the editor role later.</p><button class="button button-gold button-small" type="button" data-action="share-open">Share with classmates</button>`
     : `<span class="note-heading">Bringing in classmates</span><p>Ask an editor or the owner for the class invitation.</p>`;
   return `${renderWorkspaceHeader(esc(state.classInfo?.name || state.classInfo?.title || 'Class home'), sub, actions)}
+    ${renderSavePrompt('home')}
     <div class="overview-grid">
       <div class="subject-list">${groups}</div>
       <div class="side-stack">
@@ -1022,11 +1035,11 @@ function renderQuiz() {
   return `${renderWorkspaceHeader('Practice what stayed with you', `${esc(state.lecture.title)}. Questions from the published revision`, '')}
     <div class="section-title"><div><h2>Practice questions</h2><p>Choose an answer, read the explanation and return to the transcript when you want to check the source.</p></div></div>
     ${questions.length ? `<div class="quiz-list">${questions.map((q,index) => {
-      const selected = state.answers[q.id];
+      const selected = chosenAnswer(q.id);
       const answered = selected != null;
       const correct = selected === q.answerId;
       return `<article class="quiz-question"><span class="note-kind">QUESTION ${String(index + 1).padStart(2,'0')}</span><h3>${esc(q.prompt)}</h3><div class="choice-list">${q.choices.map((choice,i) => `<button type="button" aria-pressed="${selected === choice.id}" class="choice ${selected === choice.id ? 'selected' : ''} ${answered && choice.id === q.answerId ? 'correct' : ''} ${answered && selected === choice.id && !correct ? 'incorrect' : ''}" data-action="answer" data-question="${esc(q.id)}" data-choice="${esc(choice.id)}"><span class="choice-key">${String.fromCharCode(65+i)}</span><span>${esc(choice.text)}</span></button>`).join('')}</div>${answered ? `<div class="quiz-feedback" role="status"><strong class="${correct ? '' : 'wrong'}">${correct ? 'Correct.' : 'Not quite.'}</strong> ${esc(q.explanation)}<br/><button class="source-button" style="margin-top:10px" data-action="source" data-segment="${esc(q.sourceSegmentIds[0])}">Go to lecture source at ${formatTime(getSegment(q.sourceSegmentIds[0])?.startSec || 0)}</button></div>` : ''}</article>`;
-    }).join('')}</div>` : `<div class="empty-state"><h2>Practice questions are not ready yet.</h2><p>Questions will appear here after the class service has processed this lecture.</p></div>`}`;
+    }).join('')}</div>` : `<div class="empty-state"><h2>Practice questions are not ready yet.</h2><p>Questions will appear here after the class service has processed this lecture.</p></div>`}${renderSavePrompt('quiz')}`;
 }
 function renderOffline() {
   const canExport = Boolean(state.lecture.export?.available);
@@ -1047,6 +1060,7 @@ function renderSettings() {
     ? 'Address saved. Test the connection to confirm the service is reachable.'
     : 'No service address has been saved in this browser.';
   return `${renderWorkspaceHeader('Connection details', 'For the person maintaining this Lectio site. Students only need their class invitation.', '')}
+    ${authOn() ? `<div class="settings-account">${renderAccountPanel()}</div>` : ''}
     <div class="connection-settings">
       <section class="connection-row" aria-labelledby="connection-service-title">
         <div class="connection-copy">
@@ -1259,6 +1273,211 @@ async function joinClass() {
   } catch (error) { showInlineError(error.message); }
 }
 // A lesson link opens that lesson once the person is in the class. An unknown lesson is ignored.
+// ---- Optional sign-in: save progress, restore classes, manage phones ----
+// Everything here stays hidden until the class service says sign-in is switched on.
+function authOn() { return state.auth.config?.enabled === true && Boolean(state.auth.config?.supabaseUrl); }
+async function loadAuthConfig() {
+  if (!isApiMode()) return;
+  try {
+    const config = await apiRequest('/v1/auth/config', { noInviteToken: true });
+    state.auth.config = config;
+    state.auth.maxDevices = config?.maxDevices || 3;
+  } catch { state.auth.config = null; }
+  if (!authOn() && state.auth.account) { state.auth.account = null; }
+  if (state.view !== 'landing') render();
+}
+function chosenAnswer(questionId) {
+  if (state.answers[questionId] != null) return state.answers[questionId];
+  if (!authOn()) return null;
+  const saved = state.progress.get(`quiz:${acct.progressKey(state.lecture?.id, questionId)}`);
+  return saved?.choiceId ?? null;
+}
+async function loadProgress() {
+  if (!authOn() || !state.memberToken) return;
+  const classId = state.classInfo?.id || '';
+  if (state.progressLoaded === classId + state.memberToken) return;
+  try {
+    const data = await apiRequest('/v1/me/progress');
+    state.progress = new Map((data.progress || []).map((entry) => [`${entry.kind}:${entry.key}`, entry.value || {}]));
+    state.progressLoaded = classId + state.memberToken;
+    render();
+  } catch { /* progress is a bonus; the page works without it */ }
+}
+function saveProgress(kind, key, value) {
+  if (!authOn() || !state.memberToken) return;
+  const id = `${kind}:${key}`;
+  if (state.progress.has(id) && kind === 'study') return;
+  state.progress.set(id, value);
+  apiRequest(`/v1/me/progress/${kind}/${encodeURIComponent(key)}`, { method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ value }) })
+    .catch(() => { state.progress.delete(id); });
+}
+function progressSummary() {
+  let answered = 0; let lessonsStudied = 0;
+  for (const id of state.progress.keys()) { if (id.startsWith('quiz:')) answered += 1; else if (id.startsWith('study:')) lessonsStudied += 1; }
+  for (const questionId of Object.keys(state.answers)) { if (!state.progress.has(`quiz:${acct.progressKey(state.lecture?.id, questionId)}`)) answered += 1; }
+  return { answered, lessonsStudied };
+}
+function accountLinked() { return Boolean(state.me?.linked); }
+
+// A gentle card. It never blocks anything and goes away for a week when dismissed.
+function renderSavePrompt(where) {
+  if (!authOn() || !state.memberToken || accountLinked() || state.auth.account) return '';
+  const notice = acct.roleNotice(state.me?.signIn);
+  if (notice && where === 'home') {
+    return `<aside class="prompt-card prompt-${notice.tone}" aria-labelledby="prompt-title"><div><h2 id="prompt-title">Keep your role</h2><p>${esc(notice.text)}</p></div><div class="prompt-actions"><button class="button button-gold" type="button" data-action="account-signin" data-intent="link">Sign in with Google</button></div></aside>`;
+  }
+  if (!acct.worthKeeping(progressSummary()) || !acct.promptDue(localStorage)) return '';
+  return `<aside class="prompt-card" aria-labelledby="prompt-title"><div><h2 id="prompt-title">Save your progress</h2><p>You have started practising. Sign in with Google to keep your answers and your place, and to get your classes back if you change phone. You can keep using Lectio without it.</p></div><div class="prompt-actions"><button class="button button-gold" type="button" data-action="account-signin" data-intent="link">Sign in with Google</button><button class="button button-quiet" type="button" data-action="prompt-dismiss">Not now</button></div></aside>`;
+}
+
+function renderRoleNote() {
+  const notice = acct.roleNotice(state.me?.signIn);
+  return notice ? `<div class="account-notice account-notice-${notice.tone}" role="status">${esc(notice.text)}</div>` : '';
+}
+function renderDeviceRows() {
+  const devices = state.auth.devices;
+  if (!devices) return '';
+  if (!devices.length) return '<p class="step-note">No phones are listed yet.</p>';
+  return `<ul class="device-list">${devices.map((device) => {
+    const asking = state.auth.confirmRemove === device.id;
+    return `<li class="device-row"><div><strong>${esc(device.label)}</strong>${device.current ? '<span class="device-tag">This phone</span>' : ''}<small>Added ${esc(acct.shortDate(device.addedAt))}. Last used ${esc(acct.shortDate(device.lastSeenAt))}.</small></div>${asking
+      ? `<div class="device-confirm" role="group" aria-label="Remove ${esc(device.label)}"><p>${device.current ? 'Remove this phone? It will lose access to your classes until you sign in again.' : 'Remove this phone? It will lose access to your classes.'}</p><button class="button button-gold button-small" type="button" data-action="device-remove-yes" data-device="${esc(device.id)}">Yes, remove it</button><button class="button button-quiet button-small" type="button" data-action="device-remove-cancel">Keep it</button></div>`
+      : `<button class="button button-quiet button-small" type="button" data-action="device-remove-ask" data-device="${esc(device.id)}" aria-label="Remove ${esc(device.label)}">Remove</button>`}</li>`;
+  }).join('')}</ul>`;
+}
+function renderRestoredClasses() {
+  const list = state.auth.restored;
+  if (!list) return '';
+  if (!list.length) return '<section class="step account-step" aria-labelledby="acct-classes"><div class="step-head"><div><h2 class="step-title" id="acct-classes">Your classes</h2></div></div><p class="step-help">This account has no classes yet. Open a class invitation to join one, or create your own.</p></section>';
+  return `<section class="step account-step" aria-labelledby="acct-classes"><div class="step-head"><div><h2 class="step-title" id="acct-classes">Your classes</h2></div></div><p class="step-help">${list.length === 1 ? 'We found your class.' : `We found ${list.length} classes.`} Tap one to open it on this phone.</p><ul class="class-list">${list.map((item, index) => `<li class="class-row"><div><strong>${esc(item.class.name || 'A class')}</strong><small>You are ${esc(ROLE_LABELS[item.member.role] || 'a member')} as ${esc(item.member.displayName)}.</small></div><button class="button button-gold button-small" type="button" data-action="restore-open" data-index="${index}">${state.classInfo?.id === item.class.id ? 'Open again' : 'Open'}</button></li>`).join('')}</ul></section>`;
+}
+function renderAccountPanel() {
+  const auth = state.auth;
+  const busy = auth.busy ? `<p class="step-note" role="status">${auth.busy === 'restore' ? 'Signing you in and finding your classes...' : auth.busy === 'devices' ? 'Loading your phones...' : 'Working on it...'}</p>` : '';
+  const problem = auth.error ? `<div class="error-line account-error" role="alert">${esc(auth.error)}</div>` : '';
+  const notice = auth.notice ? `<div class="account-notice account-notice-ok" role="status">${esc(auth.notice)}</div>` : '';
+  if (!auth.account) {
+    return `${notice}${problem}${busy}<section class="step account-step" aria-labelledby="acct-title">
+      <div class="step-head"><div><h2 class="step-title" id="acct-title">Keep your classes and progress safe</h2></div></div>
+      <p class="step-help">Lectio works without an account. Sign in with Google only if you want to:</p>
+      <ul class="account-list"><li>Get your classes back on a new phone</li><li>Keep your practice answers and your place</li><li>Be a class owner or editor</li></ul>
+      <div class="step-actions"><button class="button button-gold button-big" type="button" data-action="account-signin" data-intent="link" ${auth.busy ? 'disabled' : ''}>Sign in with Google</button><button class="button button-quiet button-big" type="button" data-action="account-signin" data-intent="restore" ${auth.busy ? 'disabled' : ''}>New phone? Restore my classes</button></div>
+      <p class="step-note">Joining a class never needs an account.</p>
+      ${learnMore('Lectio asks Google who you are once, then forgets the sign-in. It keeps your email and name so you can see which account this is, and it counts how many phones you use. It never sees your Google password. Phone number sign-in is planned.')}
+    </section>`;
+  }
+  const who = [auth.account.name, auth.account.email].filter(Boolean).join(', ');
+  const hasClass = Boolean(state.memberToken && state.classInfo);
+  const linkLine = !hasClass ? '' : (accountLinked()
+    ? '<p class="account-ok">This class is saved to your account on this phone.</p>'
+    : '<p class="step-help">This class is not saved to your account yet.</p><div class="step-actions"><button class="button button-gold button-big" type="button" data-action="account-signin" data-intent="link">Save this class to my account</button></div>');
+  const phones = auth.devices
+    ? `<h3 class="account-sub">Your phones</h3><p class="step-help">You can use up to ${esc(auth.maxDevices)} phones or browsers with one account. Remove one you no longer use or have lost.</p>${renderDeviceRows()}`
+    : `<h3 class="account-sub">Your phones</h3><p class="step-help">See where you are signed in, and remove a lost phone.</p><div class="step-actions"><button class="button button-quiet button-big" type="button" data-action="devices-show" ${auth.busy ? 'disabled' : ''}>${auth.token ? 'Show my phones' : 'Sign in to see my phones'}</button></div>`;
+  const limit = auth.limit ? `<div class="account-notice account-notice-urgent" role="alert"><strong>This account is already on ${esc(auth.limit.limit)} phones.</strong> Remove one below, then try again.</div>` : '';
+  return `${notice}${problem}${busy}${limit}<section class="step account-step" aria-labelledby="acct-title">
+      <div class="step-head"><span class="step-num done" aria-hidden="true">✓</span><div><h2 class="step-title" id="acct-title">You are signed in</h2><p class="step-done">${esc(who || 'Google account')}</p></div></div>
+      ${renderRoleNote()}${linkLine}${phones}
+      ${auth.limit ? '<div class="step-actions"><button class="button button-gold button-big" type="button" data-action="account-retry">Try again</button></div>' : ''}
+      <div class="account-signout"><button class="button button-quiet" type="button" data-action="account-signout">Sign out</button><p class="step-note">Signing out keeps your classes on this phone. It only removes your account details from this screen.</p></div>
+    </section>`;
+}
+function renderAccount() {
+  return `${renderWorkspaceHeader('Your account', 'Optional. Lectio works the same without one.', '')}<div class="account-page">${renderAccountPanel()}${renderRestoredClasses()}</div>`;
+}
+
+function startSignIn(intent) {
+  if (!authOn()) return;
+  try { sessionStorage.setItem(acct.KEYS.intent, intent || 'link'); } catch { /* private mode */ }
+  location.assign(acct.authorizeUrl(state.auth.config.supabaseUrl, acct.redirectTarget(location, APP_LAUNCH)));
+}
+function authHeaders(extra = {}) { return { ...extra, Authorization: `Bearer ${state.auth.token}` }; }
+function signInProblem(error) {
+  if (error.status === 401 && (error.code === 'sign_in_invalid' || error.code === 'sign_in_required')) { state.auth.token = ''; return 'Your sign-in ran out. Tap Sign in with Google to continue.'; }
+  if (error.code === 'rate_limited') return 'That was a lot of tries in a short time. Wait a few minutes and try again.';
+  return error.message || 'Something went wrong. Try again.';
+}
+async function completeSignIn(token) {
+  state.auth.token = token; state.auth.busy = 'restore'; state.auth.error = ''; state.auth.limit = null; state.auth.notice = '';
+  setView('account');
+  try {
+    const result = await apiRequest('/v1/account/restore', {
+      method: 'POST', headers: authHeaders({ 'Content-Type': 'application/json' }),
+      body: JSON.stringify({ deviceKey: acct.deviceKey(localStorage), deviceLabel: acct.deviceLabel(navigator.userAgent) }),
+    });
+    state.auth.account = { email: result.account?.email || '', name: result.account?.name || '' };
+    acct.saveAccount(localStorage, state.auth.account);
+    state.auth.restored = result.memberships || [];
+    state.auth.busy = '';
+    state.auth.notice = state.auth.restored.length ? 'You are signed in.' : 'You are signed in. This account has no classes yet.';
+    if (state.classInfo && state.memberToken) {
+      try { applyClassData(await apiRequest(`/v1/classes/${encodeURIComponent(state.classInfo.id)}`)); } catch { /* keep what is open */ }
+    }
+    render();
+    await loadDevices(true);
+    if (!state.classInfo && state.auth.restored.length === 1) await openRestoredClass(0);
+  } catch (error) {
+    state.auth.busy = '';
+    if (error.code === 'device_limit' && error.details) {
+      state.auth.account = state.auth.account || { email: '', name: '' };
+      state.auth.limit = { limit: error.details.limit, devices: error.details.devices || [] };
+      state.auth.devices = state.auth.limit.devices;
+      state.auth.maxDevices = error.details.limit;
+    } else {
+      state.auth.error = signInProblem(error);
+    }
+    render();
+  }
+}
+async function loadDevices(quiet = false) {
+  if (!state.auth.token) { startSignIn('devices'); return; }
+  if (!quiet) { state.auth.busy = 'devices'; render(); }
+  try {
+    const data = await apiRequest('/v1/account/devices/list', { method: 'POST', headers: authHeaders({ 'Content-Type': 'application/json' }), body: JSON.stringify({ deviceKey: acct.deviceKey(localStorage) }) });
+    state.auth.devices = data.devices || [];
+    state.auth.maxDevices = data.limit || state.auth.maxDevices;
+    state.auth.error = '';
+  } catch (error) { state.auth.error = signInProblem(error); }
+  state.auth.busy = '';
+  render();
+}
+async function removeDevice(deviceId) {
+  const wasCurrent = (state.auth.devices || []).find((d) => d.id === deviceId)?.current;
+  state.auth.confirmRemove = '';
+  try {
+    await apiRequest(`/v1/account/devices/${encodeURIComponent(deviceId)}`, { method: 'DELETE', headers: authHeaders() });
+  } catch (error) { state.auth.error = signInProblem(error); render(); return; }
+  state.auth.notice = wasCurrent ? 'This phone was removed. Sign in again to get your classes back here.' : 'That phone was removed.';
+  if (wasCurrent) {
+    for (const key of [STORE.token, STORE.memberToken, STORE.classId]) localStorage.removeItem(key);
+    state.token = ''; state.memberToken = ''; state.classInfo = null; state.lecture = null; state.me = null; state.progress = new Map(); state.progressLoaded = '';
+    state.auth.devices = null; state.auth.restored = null;
+    render();
+    return;
+  }
+  if (state.auth.limit) state.auth.limit.devices = state.auth.limit.devices.filter((d) => d.id !== deviceId);
+  await loadDevices(true);
+}
+function signOut() {
+  state.auth.account = null; state.auth.token = ''; state.auth.devices = null; state.auth.restored = null; state.auth.limit = null; state.auth.error = '';
+  state.auth.notice = 'You are signed out. Your classes are still on this phone.';
+  acct.saveAccount(localStorage, null);
+  render();
+}
+async function openRestoredClass(index) {
+  const item = (state.auth.restored || [])[index];
+  if (!item) return;
+  localStorage.setItem(STORE.classId, item.class.id);
+  localStorage.setItem(STORE.memberToken, item.member.memberToken);
+  localStorage.setItem(STORE.name, item.member.displayName);
+  localStorage.removeItem(STORE.token);
+  state.token = ''; state.memberToken = item.member.memberToken; state.memberName = item.member.displayName;
+  state.progress = new Map(); state.progressLoaded = '';
+  state.auth.notice = '';
+  await restoreSavedClass();
+  toast(`${item.class.name || 'Your class'} is open.`);
+}
+
 async function openPendingLesson() {
   const id = state.pendingLessonId; state.pendingLessonId = '';
   if (!id || !(state.remoteLectures || []).some((item) => item.id === id)) return;
@@ -1316,6 +1535,7 @@ async function restoreSavedClass() {
     state.selectedRecordingId = state.lecture?.selection?.recordingId || null;
     state.view = 'workspace';
     render();
+    loadProgress();
     await openPendingLesson();
   } catch (error) {
     if (error.status === 401) {
@@ -2079,8 +2299,9 @@ async function activatePhoto(photoId) {
   setTimeout(() => document.getElementById(`timeline-photo-${photoId}`)?.scrollIntoView({ behavior:'smooth', block:'center' }), 40);
 }
 function answerQuestion(questionId, choiceId) {
-  if (state.answers[questionId]) return;
+  if (chosenAnswer(questionId) != null) return;
   state.answers[questionId] = choiceId;
+  saveProgress('quiz', acct.progressKey(state.lecture?.id, questionId), { choiceId, lectureId: state.lecture?.id });
   render();
 }
 async function copyInvite() {
@@ -2233,6 +2454,7 @@ async function openLessonById(id) {
   state.answers = {};
   state.newerRevision = 0;
   await loadFlags();
+  if (state.lecture.status === 'ready') saveProgress('study', acct.progressKey(state.lecture.id, 'opened'), { lectureId: state.lecture.id });
   setView(state.lecture.status === 'ready' ? 'notes' : 'capture');
 }
 function leaveClass() {
@@ -2468,6 +2690,15 @@ document.addEventListener('click', async (event) => {
   try {
     if (action === 'home') { setView(APP_LAUNCH && state.classInfo ? 'workspace' : HOME_VIEW); history.replaceState(null,'',location.pathname + location.search); }
     else if (action === 'about') { setView('landing'); }
+    else if (action === 'account-signin') startSignIn(actionNode.dataset.intent);
+    else if (action === 'account-signout') signOut();
+    else if (action === 'account-retry') await completeSignIn(state.auth.token);
+    else if (action === 'devices-show') await loadDevices();
+    else if (action === 'device-remove-ask') { state.auth.confirmRemove = actionNode.dataset.device; render(); $(`[data-action="device-remove-yes"]`)?.focus(); }
+    else if (action === 'device-remove-cancel') { state.auth.confirmRemove = ''; render(); }
+    else if (action === 'device-remove-yes') await removeDevice(actionNode.dataset.device);
+    else if (action === 'restore-open') await openRestoredClass(Number(actionNode.dataset.index));
+    else if (action === 'prompt-dismiss') { acct.dismissPrompt(localStorage); render(); }
     else if (action === 'start-open') await openApp();
     else if (action === 'app-status') showModal('app-status');
     else if (action === 'start-join') showModal('join');
@@ -2520,7 +2751,7 @@ document.addEventListener('click', async (event) => {
       state.selectedRecordingId = state.lecture?.selection?.recordingId || null;
       state.answers = {};
       if (canPublish() && state.lecture?.review?.available && !state.lecture.revision) { await loadReview(); setView('review'); }
-      else { state.newerRevision = 0; await loadFlags(); setView(state.lecture?.status === 'ready' ? 'notes' : 'capture'); }
+      else { state.newerRevision = 0; await loadFlags(); if (state.lecture?.status === 'ready') saveProgress('study', acct.progressKey(state.lecture.id, 'opened'), { lectureId: state.lecture.id }); setView(state.lecture?.status === 'ready' ? 'notes' : 'capture'); }
     }
     else if (action === 'copy-invite') copyInvite();
     else if (action === 'share-open') openShare();
@@ -2599,6 +2830,11 @@ document.addEventListener('change', async (event) => {
 });
 
 // A shared invite fragment pre-fills the join form. It never exposes the token to a server URL.
+// Coming back from Google: the short-lived sign-in is in the address after the #. Take it out of the address at once.
+const signInReturn = acct.parseSignInHash(location.hash);
+if (signInReturn) history.replaceState(null, '', acct.cleanAddress(location));
+const returningFromSignIn = Boolean(signInReturn) || new URLSearchParams(location.search).get('signin') === '1';
+if (returningFromSignIn) { if (!signInReturn) history.replaceState(null, '', acct.cleanAddress(location)); state.view = 'welcome'; }
 const initialParams = new URLSearchParams(location.hash.slice(1));
 const initialToken = initialParams.get('token');
 state.pendingLessonId = initialParams.get('lesson') || '';
@@ -2634,10 +2870,24 @@ render();
 startVersionWatch();
 initHeroVideoCarousel();
 if (!initialToken || alreadyInClass) {
-  state.opening = APP_LAUNCH && hasSavedClass();
+  state.opening = (APP_LAUNCH || returningFromSignIn) && hasSavedClass();
   if (state.opening) render();
   restoreSavedClass().finally(() => {
     // A saved class that could not be reopened leaves the start screen, not the introduction page.
     if (state.opening) { state.opening = false; if (state.view === 'welcome') render(); }
   });
+}
+// Ask the class service whether sign-in is switched on. Until it says yes, none of the sign-in screens exist.
+(async () => {
+  await loadAuthConfig();
+  if (signInReturn?.accessToken && authOn()) {
+    await sleepUntilClassSettled();
+    await completeSignIn(signInReturn.accessToken);
+  } else if (signInReturn?.error && authOn()) {
+    state.auth.error = 'The Google sign-in did not finish. You can try again whenever you like.';
+    setView('account');
+  } else { loadProgress(); }
+})();
+function sleepUntilClassSettled() {
+  return new Promise((resolve) => { const started = Date.now(); const tick = () => { if (!state.opening || Date.now() - started > 8000) resolve(); else setTimeout(tick, 100); }; tick(); });
 }

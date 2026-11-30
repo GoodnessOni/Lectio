@@ -102,7 +102,7 @@ Sign-in is optional and off until `LECTIO_AUTH_GOOGLE=1` is set together with `S
 | `LECTIO_JOIN_RATE_IP`, `LECTIO_JOIN_RATE_CLASS`, `LECTIO_ACCOUNT_RATE_IP`, `LECTIO_RATE_WINDOW_SEC` | `40`, `120`, `30`, `600` | Attempts allowed in the window. |
 | `LECTIO_PROXY_HOPS` | `1` | Trusted proxies in front of the service (Render adds one). |
 
-Dashboard steps (done by a person, not by the service):
+Dashboard steps (done by a person, not by the service). The full numbered checklist with exact addresses is in [docs/google-signin-setup.md](../docs/google-signin-setup.md):
 
 1. In Google Cloud Console, create an OAuth client of type Web application. Add `https://<project-ref>.supabase.co/auth/v1/callback` as an authorised redirect URI.
 2. In the Supabase dashboard, open Authentication, Sign In / Providers, enable Google and paste the client ID and secret.

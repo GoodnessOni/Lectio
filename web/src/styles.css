@@ -2012,3 +2012,32 @@ select.input { appearance: auto; }
 
 .contribution { display: block; margin-top: 4px; color: #5a5448; font-weight: 600; }
 .contribution-used { color: #1d6b3a; }
+
+/* Optional sign-in: same calm style as the lesson steps */
+.prompt-card { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 14px 24px; border: 1px solid #e3d6a4; background: #fff9e3; border-radius: 14px; padding: 18px 20px; margin: 0 0 22px; max-width: 920px; }
+.prompt-card h2 { margin: 0 0 4px; font-size: 20px; letter-spacing: -.01em; }
+.prompt-card p { margin: 0; font-size: 16px; line-height: 1.5; max-width: 60ch; color: #3a372f; }
+.prompt-urgent { background: #fdecea; border-color: #e2b0ab; }
+.prompt-actions { display: flex; flex-wrap: wrap; gap: 10px; }
+.prompt-actions .button { min-height: 48px; font-weight: 800; }
+.account-page { display: grid; gap: 18px; max-width: 760px; }
+.settings-account { display: grid; gap: 18px; max-width: 760px; margin-bottom: 28px; }
+.account-step .step-actions { margin-top: 14px; }
+.account-list { margin: 6px 0 0; padding-left: 22px; font-size: 17px; line-height: 1.7; }
+.account-sub { margin: 22px 0 4px; font-size: 18px; }
+.account-ok { margin: 12px 0 0; color: #1d6b3a; font-weight: 700; font-size: 16px; }
+.account-notice { border-radius: 12px; padding: 12px 16px; font-size: 16px; line-height: 1.5; border: 1px solid #cfc9b9; background: #f6f3e9; color: #2b2922; }
+.account-notice-ok { border-color: #b7d9c2; background: #eaf6ee; color: #174d2a; }
+.account-notice-urgent { border-color: #e2b0ab; background: #fdecea; color: #6b1711; }
+.account-notice-soft { border-color: #e3d6a4; background: #fff9e3; }
+.account-error { border-radius: 12px; padding: 12px 16px; }
+.device-list, .class-list { list-style: none; margin: 12px 0 0; padding: 0; display: grid; gap: 10px; }
+.device-row, .class-row { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 10px 16px; border: 1px solid #ded9cc; border-radius: 12px; padding: 12px 14px; background: #fff; }
+.device-row strong, .class-row strong { font-size: 17px; }
+.device-row small, .class-row small { display: block; margin-top: 3px; color: #5a5448; font-size: 14px; }
+.device-tag { margin-left: 8px; font-size: 13px; font-weight: 700; color: #174d2a; background: #eaf6ee; border: 1px solid #b7d9c2; border-radius: 999px; padding: 2px 9px; }
+.device-confirm { flex: 1 1 100%; display: flex; flex-wrap: wrap; align-items: center; gap: 10px; }
+.device-confirm p { margin: 0; flex: 1 1 260px; font-size: 15px; }
+.account-signout { margin-top: 24px; padding-top: 16px; border-top: 1px solid #ece7d8; }
+.account-signout .step-note { margin-top: 8px; }
+.welcome-restore { margin-top: 14px; font-size: 16px; }
