@@ -1879,3 +1879,10 @@ select.input { appearance: auto; }
 .share-qr-copy { flex: 1 1 200px; display: grid; gap: 12px; font-size: var(--fs-sm); line-height: 1.55; }
 .share-qr-copy p { margin: 0; }
 @media (max-width: 420px) { .share-qr-code { width: 100%; max-width: 260px; height: auto; aspect-ratio: 1; } .share-actions .button { width: 100%; } }
+
+/* Replace or cancel the invitation. */
+.share-safety, .share-confirm { padding: 14px 16px; border: 1px solid var(--line-strong); border-radius: 10px; background: var(--white); display: grid; gap: 10px; }
+.share-safety h3, .share-confirm h3 { margin: 0; font-size: var(--fs-base); }
+.share-safety p, .share-confirm p { margin: 0; font-size: var(--fs-sm); line-height: 1.55; }
+.share-confirm { border-color: var(--gold-deep); border-left: 4px solid var(--gold-deep); background: #fffaf0; }
+.share-confirm h3:focus-visible { outline: 3px solid var(--focus); outline-offset: 3px; }

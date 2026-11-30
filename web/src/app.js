@@ -23,6 +23,7 @@ const state = {
   flags: [],
   photoTried: new Set(),
   shareScope: 'class',
+  shareConfirm: null,
   pendingLessonId: '',
   startedAtByFile: new WeakMap(),
   flagTarget: null,
@@ -1698,7 +1699,35 @@ function currentShare() {
   const message = shareMessage({ classTitle: state.classInfo?.title || 'my class', lessonTitle: useLesson ? lesson.title : '', url });
   return { url, message, lesson, useLesson };
 }
+function renderInviteSafety() {
+  const info = state.classInfo || {};
+  const changed = info.inviteChangedAt ? `<p class="microcopy">The link was last ${info.inviteActive === false ? 'cancelled' : 'replaced'} by ${esc(info.inviteChangedBy || 'an editor')} on ${esc(formatDate(String(info.inviteChangedAt).slice(0, 10)))}.</p>` : '';
+  if (state.shareConfirm) {
+    const replacing = state.shareConfirm === 'rotate';
+    return `<section class="share-confirm" role="alertdialog" aria-labelledby="share-confirm-heading" aria-describedby="share-confirm-text">
+      <h3 id="share-confirm-heading" tabindex="-1">${replacing ? 'Replace this link?' : 'Cancel this link?'}</h3>
+      <p id="share-confirm-text">${replacing ? 'The current link and its QR code stop working straight away. Anyone who only has the old link cannot join. You will get a new link to share.' : 'The current link and its QR code stop working straight away, and nobody can join until you create a new link.'} People who are already in ${esc(info.title || 'the class')} stay in.</p>
+      <div class="record-row"><button class="button button-gold button-small" type="button" data-action="share-confirm-yes">${replacing ? 'Yes, replace the link' : 'Yes, cancel the link'}</button><button class="button button-quiet button-small" type="button" data-action="share-confirm-no">Keep the current link</button></div>
+    </section>`;
+  }
+  return `<section class="share-safety" aria-labelledby="share-safety-heading">
+    <h3 id="share-safety-heading">If the link got out</h3>
+    <p>Replace it, and the old link and QR code stop working. People who are already in the class stay in.</p>
+    <div class="record-row"><button class="button button-quiet button-small" type="button" data-action="share-rotate">Replace this link</button><button class="button button-quiet button-small" type="button" data-action="share-cancel">Cancel the link</button></div>
+    ${changed}
+  </section>`;
+}
+function renderShareOff() {
+  const info = state.classInfo || {};
+  return `<div class="share-modal">
+    <p class="share-warning" role="status"><strong>Invitations are off for ${esc(info.title || 'this class')}.</strong> Nobody can join with an old link or QR code. People who are already in the class are not affected.</p>
+    ${info.inviteChangedAt ? `<p class="microcopy">The link was cancelled by ${esc(info.inviteChangedBy || 'an editor')} on ${esc(formatDate(String(info.inviteChangedAt).slice(0, 10)))}.</p>` : ''}
+    <div class="share-actions"><button class="button button-gold" type="button" data-action="share-rotate-now">Create a new link</button></div>
+    <p class="microcopy" id="share-status" role="status" aria-live="polite"></p>
+  </div>`;
+}
 function renderShareBody() {
+  if (state.classInfo?.inviteActive === false) return renderShareOff();
   const { url, message, lesson, useLesson } = currentShare();
   const scope = lesson ? `<fieldset class="share-scope"><legend class="field-label">What should the link open?</legend>
       <label class="share-radio"><input type="radio" name="share-scope" value="class" ${useLesson ? '' : 'checked'} /><span>The class home</span></label>
@@ -1719,13 +1748,15 @@ function renderShareBody() {
         <button class="button button-quiet button-small" type="button" data-action="share-qr-download">Download the QR code (PNG)</button>
       </div>
     </div>
-    <p class="modal-foot">The invitation sits after the # in the address, and a browser does not send that part to the website. Changing or cancelling an invitation is planned.</p>
+    ${renderInviteSafety()}
+    <p class="modal-foot">The invitation sits after the # in the address, and a browser does not send that part to the website.</p>
     <p class="microcopy" id="share-status" role="status" aria-live="polite"></p>
   </div>`;
 }
 function openShare() {
   if (!isApiMode()) return toast('Open your connected class before sharing an invitation.');
-  if (!shareToken()) return toast('Ask an editor or the owner of this class for the invitation.');
+  if (!shareToken() && !(canPublish() && state.classInfo?.inviteActive === false)) return toast('Ask an editor or the owner of this class for the invitation.');
+  state.shareConfirm = null;
   state.shareScope = shareTarget().lesson ? 'lesson' : 'class';
   showModal('share');
 }
@@ -1757,6 +1788,29 @@ async function shareQrDownload() {
     setTimeout(() => URL.revokeObjectURL(link.href), 4000);
     setShareStatus('QR code saved as lectio-invitation-qr.png.');
   } catch (error) { setShareStatus(error.message); }
+}
+async function changeInvite(action) {
+  const classId = encodeURIComponent(state.classInfo.id);
+  const path = action === 'cancel' ? `/v1/classes/${classId}/invite` : `/v1/classes/${classId}/invite/rotate`;
+  try {
+    const data = await apiRequest(path, { method: action === 'cancel' ? 'DELETE' : 'POST' });
+    state.classInfo = { ...state.classInfo, ...data.class };
+    if (data.class.inviteToken) { state.token = data.class.inviteToken; localStorage.setItem(STORE.token, state.token); }
+    state.shareConfirm = null;
+    $('#modal-body').innerHTML = renderShareBody();
+    setShareStatus(action === 'cancel' ? 'The link was cancelled. The old link and QR code no longer work.' : 'The link was replaced. The old link and QR code no longer work. Share the new one.');
+    ($('#share-link') || $('[data-action="share-rotate-now"]'))?.focus();
+  } catch (error) {
+    state.shareConfirm = null;
+    $('#modal-body').innerHTML = renderShareBody();
+    setShareStatus(error.message);
+  }
+}
+function setShareConfirm(kind) {
+  const previous = state.shareConfirm;
+  state.shareConfirm = kind;
+  $('#modal-body').innerHTML = renderShareBody();
+  ($('#share-confirm-heading') || $(previous === 'cancel' ? '[data-action="share-cancel"]' : '[data-action="share-rotate"]'))?.focus();
 }
 async function openLessonById(id) {
   const fresh = await apiRequest(`/v1/lectures/${encodeURIComponent(id)}`);
@@ -2034,6 +2088,11 @@ document.addEventListener('click', async (event) => {
     else if (action === 'copy-invite') copyInvite();
     else if (action === 'share-open') openShare();
     else if (action === 'share-copy') await shareCopy();
+    else if (action === 'share-rotate') setShareConfirm('rotate');
+    else if (action === 'share-cancel') setShareConfirm('cancel');
+    else if (action === 'share-confirm-no') setShareConfirm(null);
+    else if (action === 'share-confirm-yes') await changeInvite(state.shareConfirm === 'cancel' ? 'cancel' : 'rotate');
+    else if (action === 'share-rotate-now') await changeInvite('rotate');
     else if (action === 'share-native') await shareNative();
     else if (action === 'share-qr-download') await shareQrDownload();
     else if (action === 'refresh-lecture') await refreshLectureStatus();
