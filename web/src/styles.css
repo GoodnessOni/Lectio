@@ -1886,3 +1886,20 @@ select.input { appearance: auto; }
 .share-safety p, .share-confirm p { margin: 0; font-size: var(--fs-sm); line-height: 1.55; }
 .share-confirm { border-color: var(--gold-deep); border-left: 4px solid var(--gold-deep); background: #fffaf0; }
 .share-confirm h3:focus-visible { outline: 3px solid var(--focus); outline-offset: 3px; }
+
+/* Graphs: a description, a sound and the numbers. */
+.graph-toolbar { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 16px; margin: 0 0 22px; }
+.graph-toolbar .microcopy { margin: 0; max-width: 60ch; }
+.graph-button { min-height: var(--tap); }
+.timeline-graph { max-width: 640px; margin: 18px 0 4px; padding: 16px 18px; border: 1px solid var(--line-strong); border-radius: 10px; background: var(--white); }
+.timeline-graph h2 { margin: 0 0 4px; font-size: 20px; line-height: 1.35; }
+.graph-meta { margin: 0 0 8px; color: #565850; font-size: var(--fs-xs); }
+.graph-summary { margin: 0 0 12px; max-width: 62ch; color: #33352f; font-size: var(--fs-sm); line-height: 1.6; }
+.graph-status { min-height: 1.4em; margin: 6px 0 0; }
+.graph-values summary { display: inline-flex; align-items: center; min-height: var(--tap); cursor: pointer; color: var(--gold-deep); font-weight: 700; font-size: var(--fs-sm); text-decoration: underline; text-underline-offset: 3px; }
+.graph-values summary:focus-visible, .graph-button:focus-visible { outline: 3px solid var(--focus, #1a56db); outline-offset: 2px; }
+.graph-values table { border-collapse: collapse; margin: 6px 0 4px; font-size: var(--fs-xs); }
+.graph-values caption { text-align: left; color: #565850; padding-bottom: 6px; }
+.graph-values th, .graph-values td { border: 1px solid var(--line-strong); padding: 6px 14px; text-align: right; }
+.graph-points { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; line-height: 1.5; min-height: 140px; resize: vertical; }
+.form-error { margin: 0; color: #9b2d20; font-size: var(--fs-sm); min-height: 1.2em; }

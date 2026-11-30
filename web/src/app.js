@@ -22,6 +22,8 @@ const state = {
   review: null,
   flags: [],
   photoTried: new Set(),
+  graphEdit: null,
+  graphAudio: null,
   shareScope: 'class',
   shareConfirm: null,
   pendingLessonId: '',
@@ -188,6 +190,7 @@ function announceView() {
   heading.focus({ preventScroll: true });
 }
 function releaseMediaUrls() {
+  stopGraphSound();
   state.audioElement?.pause();
   if (state.audioObjectUrl) URL.revokeObjectURL(state.audioObjectUrl);
   state.audioObjectUrl = null;
@@ -789,6 +792,11 @@ function renderCapture() {
           <p class="microcopy" style="margin-top:8px">JPEG, PNG or WebP, up to 20 MB each. Lectio places a photo from when it was taken, using a recording made on a phone or in this app. If it cannot tell, it leaves the photo unplaced and asks you for the moment. It never guesses. A photo sent through a messaging app often loses its time, so type the moment for those.</p>
         </div>
         <div>
+          <span class="field-label">Optional graph</span>
+          <div class="record-row"><button class="button button-quiet button-small graph-button" type="button" data-action="graph-add" ${canContribute ? '' : 'disabled'}>Add a graph</button>${(state.lecture.graphs || []).length ? `<span class="microcopy">${(state.lecture.graphs || []).length} added. They appear on the lecture timeline.</span>` : ''}</div>
+          <p class="microcopy" style="margin-top:8px">Type or paste the numbers of a graph from the board. Lectio writes a description of its shape and makes a short sound where a higher pitch means a higher value. Reading a graph straight from a photo is planned.</p>
+        </div>
+        <div>
           <span class="field-label">Processing</span>
           ${canPublish()
             ? `<div class="record-row"><button class="button button-gold button-small" data-action="process" ${recordings.length === 0 || busy || !canContribute ? 'disabled' : ''}>${state.lecture.revision > 0 ? 'Prepare a new version for review' : 'Prepare notes for review'}</button><button class="button button-quiet button-small" data-action="view" data-view="settings">Connection details</button></div>
@@ -816,13 +824,16 @@ function renderEvidenceTimeline() {
 
   const ensureMoment = (seconds) => {
     const at = Math.max(0, Math.round(Number(seconds) || 0));
-    if (!moments.has(at)) moments.set(at, { at, segments:[], notes:[], photos:[] });
+    if (!moments.has(at)) moments.set(at, { at, segments:[], notes:[], photos:[], graphs:[] });
     return moments.get(at);
   };
 
   for (const segment of segments) ensureMoment(segment.startSec).segments.push(segment);
   const unplacedPhotos = photos.filter((photo) => photo.timestampSec == null);
   for (const photo of photos) if (photo.timestampSec != null) ensureMoment(photo.timestampSec).photos.push(photo);
+  const graphs = state.lecture.graphs || [];
+  const unplacedGraphs = graphs.filter((graph) => graph.timestampSec == null);
+  for (const graph of graphs) if (graph.timestampSec != null) ensureMoment(graph.timestampSec).graphs.push(graph);
 
   for (const note of notes) {
     const sourceIds = Array.isArray(note.sourceSegmentIds) ? note.sourceSegmentIds : [];
@@ -831,8 +842,8 @@ function renderEvidenceTimeline() {
     else notesWithoutSource.push(note);
   }
 
-  if (!moments.size && !notesWithoutSource.length && !unplacedPhotos.length) {
-    return `<div class="empty-state"><h2>The lecture timeline is not ready yet.</h2><p>After this lecture is processed, its transcript, source-linked notes and board photos will appear here in chronological order.</p></div>`;
+  if (!moments.size && !notesWithoutSource.length && !unplacedPhotos.length && !unplacedGraphs.length) {
+    return `${renderGraphToolbar()}<div class="empty-state"><h2>The lecture timeline is not ready yet.</h2><p>After this lecture is processed, its transcript, source-linked notes and board photos will appear here in chronological order.</p></div>`;
   }
 
   const ordered = [...moments.values()].sort((a,b) => a.at - b.at);
@@ -856,16 +867,18 @@ function renderEvidenceTimeline() {
     }).join('');
 
     const photoHtml = moment.photos.map(renderTimelinePhoto).join('');
+    const graphHtml = moment.graphs.map(renderTimelineGraph).join('');
 
     return `<article class="lecture-moment">
       <time class="lecture-moment-time">${formatTime(moment.at)}</time>
-      <div class="lecture-moment-content">${segmentHtml}${noteHtml}${photoHtml}</div>
+      <div class="lecture-moment-content">${segmentHtml}${noteHtml}${photoHtml}${graphHtml}</div>
     </article>`;
   }).join('');
 
   const unlinked = notesWithoutSource.length ? `<section class="timeline-unlinked"><h2>Additional notes</h2>${notesWithoutSource.map((note) => `<article class="timeline-note"><h2>${esc(note.heading)}</h2><p>${esc(note.body)}</p>${Array.isArray(note.steps) && note.steps.length ? `<ol>${note.steps.map((step) => `<li>${esc(step)}</li>`).join('')}</ol>` : ''}</article>`).join('')}</section>` : '';
   const unplaced = unplacedPhotos.length ? `<section class="timeline-unplaced" aria-labelledby="unplaced-heading"><h2 id="unplaced-heading">Photos not placed yet (${unplacedPhotos.length})</h2><p class="microcopy">Lectio could not tell when these were taken, so it has not guessed. ${unplacedPhotos.some(canManagePhoto) ? 'Set the moment for each one.' : 'The person who added them, or an editor, can set the moment.'}</p>${unplacedPhotos.map(renderTimelinePhoto).join('')}</section>` : '';
-  return `<div class="lecture-timeline">${timeline}${unplaced}${unlinked}</div>`;
+  const unplacedGraphHtml = unplacedGraphs.length ? `<section class="timeline-unplaced" aria-labelledby="unplaced-graphs-heading"><h2 id="unplaced-graphs-heading">Graphs not tied to a moment (${unplacedGraphs.length})</h2><p class="microcopy">These graphs were added without a moment and without a placed photo. They still have a description and a sound.</p>${unplacedGraphs.map(renderTimelineGraph).join('')}</section>` : '';
+  return `${renderGraphToolbar()}<div class="lecture-timeline">${timeline}${unplacedGraphHtml}${unplaced}${unlinked}</div>`;
 }
 function renderNotes() {
   const status = `<span class="status-label ${statusClass(state.lecture.status)}">${esc(statusText())}</span>`;
@@ -1002,6 +1015,11 @@ function showModal(kind) {
     eyebrow.textContent = 'TELL AN EDITOR';
     const target = state.flagTarget;
     body.innerHTML = `<form class="modal-form" id="flag-form"><p class="flag-target">${esc(target?.heading || '')}</p><label><span class="field-label">What is the problem?</span><select class="input" id="flag-reason">${Object.entries(FLAG_REASONS).map(([value, label]) => `<option value="${value}">${esc(label)}</option>`).join('')}</select></label><label><span class="field-label">Details (optional)</span><textarea class="input" id="flag-comment" rows="3" maxlength="500" placeholder="For example: the value at 12:40 sounds like 300, not 30"></textarea></label><button class="button button-gold" type="submit">Send flag <span>↗</span></button></form><p class="modal-foot">Editors and the owner see your flag, with your name. The note stays as it is until an editor publishes a new version.</p>`;
+  } else if (kind === 'graph') {
+    const edit = state.graphEdit;
+    title.textContent = edit ? 'Change this graph' : 'Add a graph';
+    eyebrow.textContent = 'GRAPH';
+    body.innerHTML = renderGraphForm(edit);
   } else if (kind === 'subject') {
     title.textContent = 'Add a subject';
     eyebrow.textContent = 'NEW SUBJECT';
@@ -1472,6 +1490,178 @@ async function removePhoto(photoId) {
 }
 function replacePhoto(photo) {
   state.lecture.photos = sortPhotos((state.lecture.photos || []).map((item) => item.id === photo.id ? photo : item));
+}
+// ---- Graphs: typed numbers become a description and a sound ----
+function canManageGraph(graph) {
+  return canPublish() || (Boolean(graph.createdBy) && graph.createdBy === state.memberName);
+}
+function parseGraphPoints(text) {
+  const points = [];
+  const lines = String(text || '').split(/\r?\n/);
+  lines.forEach((raw, index) => {
+    const line = raw.trim();
+    if (!line) return;
+    const parts = line.split(/[\s,;]+/).filter(Boolean);
+    const numbers = parts.map(Number);
+    if (parts.length !== 2 || numbers.some((n) => !Number.isFinite(n))) throw new Error(`Line ${index + 1}: write two numbers, for example 2, 4.5.`);
+    if (numbers.some((n) => Math.abs(n) > 1e9)) throw new Error(`Line ${index + 1}: the numbers must be smaller than one billion.`);
+    points.push({ x: numbers[0], y: numbers[1] });
+  });
+  if (points.length < 2) throw new Error('Add at least 2 lines, one point each.');
+  if (points.length > 200) throw new Error('A graph can have at most 200 points.');
+  const seen = new Set();
+  for (const point of points) {
+    if (seen.has(point.x)) throw new Error(`The value ${point.x} appears twice as an x. Each x can appear once.`);
+    seen.add(point.x);
+  }
+  return points;
+}
+function graphPointsText(graph) {
+  return (graph?.points || []).map((point) => `${point.x}, ${point.y}`).join('\n');
+}
+function renderGraphForm(graph) {
+  const photos = (state.lecture?.photos || []).filter((photo) => !photo.blob);
+  const options = [`<option value="">No photo</option>`, ...photos.map((photo) => `<option value="${esc(photo.id)}" ${graph?.photoId === photo.id ? 'selected' : ''}>${esc(photo.caption || photo.fileName)}${photo.timestampSec == null ? '' : ` (${formatTime(photo.timestampSec)})`}</option>`)].join('');
+  return `<form class="modal-form graph-form" id="graph-form" novalidate>
+    <label><span class="field-label">Title</span><input class="input" id="graph-title" required maxlength="120" value="${esc(graph?.title || '')}" placeholder="For example Velocity against time"/></label>
+    <div class="form-row">
+      <label><span class="field-label">Horizontal axis (optional)</span><input class="input" id="graph-xlabel" maxlength="60" value="${esc(graph?.xLabel || '')}" placeholder="time (s)"/></label>
+      <label><span class="field-label">Vertical axis (optional)</span><input class="input" id="graph-ylabel" maxlength="60" value="${esc(graph?.yLabel || '')}" placeholder="velocity (m/s)"/></label>
+    </div>
+    <label><span class="field-label">Points, one per line as x, y</span><textarea class="input graph-points" id="graph-points" rows="7" spellcheck="false" aria-describedby="graph-points-help" placeholder="0, 0&#10;1, 1&#10;2, 4&#10;3, 9">${esc(graphPointsText(graph))}</textarea></label>
+    <p class="microcopy" id="graph-points-help">Type the values you read off the board, or paste two columns from a spreadsheet. Between 2 and 200 points. Lectio joins them with straight lines.</p>
+    <div class="form-row">
+      <label><span class="field-label">Moment in the lecture (optional)</span><input class="input" id="graph-moment" inputmode="numeric" autocomplete="off" value="${graph?.placement === 'manual' ? esc(formatTime(graph.timestampSec)) : ''}" placeholder="12:40"/></label>
+      <label><span class="field-label">Board photo (optional)</span><select class="input" id="graph-photo">${options}</select></label>
+    </div>
+    <label><span class="field-label">Note (optional)</span><input class="input" id="graph-note" maxlength="500" value="${esc(graph?.note || '')}" placeholder="For example, from the board at the end of the lecture"/></label>
+    <p class="form-error" id="graph-error" role="alert"></p>
+    <button class="button button-gold" type="submit" id="graph-submit">${graph ? 'Save changes' : 'Add graph'} <span>↗</span></button>
+  </form>
+  <p class="modal-foot">Without a moment, a graph sits next to its photo. With neither, it is listed under graphs not tied to a moment.</p>`;
+}
+function replaceGraph(graph) {
+  const list = (state.lecture.graphs || []).filter((item) => item.id !== graph.id);
+  list.push(graph);
+  list.sort((a, b) => (a.timestampSec == null) - (b.timestampSec == null) || (a.timestampSec || 0) - (b.timestampSec || 0));
+  state.lecture.graphs = list;
+}
+async function saveGraph() {
+  const error = $('#graph-error');
+  const fail = (message) => { if (error) error.textContent = message; $('#graph-submit')?.removeAttribute('disabled'); };
+  const edit = state.graphEdit;
+  try {
+    if (error) error.textContent = '';
+    const title = $('#graph-title').value.trim();
+    if (!title) throw new Error('Give the graph a title.');
+    const body = { title, xLabel: $('#graph-xlabel').value.trim(), yLabel: $('#graph-ylabel').value.trim(), note: $('#graph-note').value.trim(), points: parseGraphPoints($('#graph-points').value) };
+    const moment = $('#graph-moment').value.trim();
+    body.timestampSec = moment ? parseMoment(moment) : null;
+    body.photoId = $('#graph-photo').value || null;
+    $('#graph-submit').setAttribute('disabled', '');
+    const path = edit ? `/v1/graphs/${encodeURIComponent(edit.id)}` : `/v1/lectures/${encodeURIComponent(state.lecture.id)}/graphs`;
+    const data = await apiRequest(path, { method: edit ? 'PATCH' : 'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify(body) });
+    const old = edit ? state.mediaUrls.get(`graph:${edit.soundAssetId}`) : null;
+    if (old && edit.soundAssetId !== data.graph.soundAssetId) { URL.revokeObjectURL(old); state.mediaUrls.delete(`graph:${edit.soundAssetId}`); }
+    if (state.graphAudio?.id === data.graph.id) stopGraphSound();
+    replaceGraph(data.graph);
+    closeModal();
+    state.focusSelector = `#timeline-graph-${CSS.escape(data.graph.id)} h2`;
+    render();
+    toast(edit ? 'Graph updated.' : 'Graph added. It is on the lecture timeline.');
+  } catch (err) { fail(err.message); }
+}
+async function removeGraph(graphId) {
+  if (!window.confirm('Remove this graph from the lesson for everyone?')) return;
+  try {
+    await apiRequest(`/v1/graphs/${encodeURIComponent(graphId)}`, { method:'DELETE' });
+    const graph = (state.lecture.graphs || []).find((item) => item.id === graphId);
+    if (state.graphAudio?.id === graphId) stopGraphSound();
+    const key = graph ? `graph:${graph.soundAssetId}` : '';
+    const url = state.mediaUrls.get(key); if (url) { URL.revokeObjectURL(url); state.mediaUrls.delete(key); }
+    state.lecture.graphs = (state.lecture.graphs || []).filter((item) => item.id !== graphId);
+    state.focusSelector = '#workspace-view h1';
+    render(); toast('Graph removed.');
+  } catch (err) { toast(err.message); }
+}
+function graphWhere(graph) {
+  if (graph.timestampSec == null) return 'Not tied to a moment';
+  return `${formatTime(graph.timestampSec)} · Graph${graph.placement === 'photo' ? ', next to its board photo' : ''}`;
+}
+function renderGraphToolbar() {
+  if (!isApiMode() || !state.lecture?.id) return '';
+  return `<div class="graph-toolbar"><button class="button button-quiet button-small graph-button" type="button" data-action="graph-add">Add a graph</button><p class="microcopy">Type the numbers of a graph from the board. Lectio describes it in words and plays it as a sound.</p></div>`;
+}
+function renderTimelineGraph(graph) {
+  const id = esc(graph.id);
+  const rows = (graph.points || []).map((point) => `<tr><td>${esc(point.x)}</td><td>${esc(point.y)}</td></tr>`).join('');
+  const speak = typeof window.speechSynthesis !== 'undefined' && typeof window.SpeechSynthesisUtterance === 'function'
+    ? `<button class="button button-quiet button-small graph-button" type="button" data-action="graph-speak" data-graph="${id}">Read the description aloud</button>` : '';
+  const manage = canManageGraph(graph)
+    ? `<button class="button button-quiet button-small graph-button" type="button" data-action="graph-edit" data-graph="${id}">Change<span class="sr-only"> graph: ${esc(graph.title)}</span></button><button class="button button-quiet button-small graph-button" type="button" data-action="graph-remove" data-graph="${id}">Remove<span class="sr-only"> graph: ${esc(graph.title)}</span></button>` : '';
+  return `<article class="timeline-graph" id="timeline-graph-${id}" aria-labelledby="tgh-${id}">
+    <h2 id="tgh-${id}" tabindex="-1"><span class="sr-only">Graph: </span>${esc(graph.title)}</h2>
+    <p class="graph-meta">${esc(graphWhere(graph))}${graph.createdBy ? ` · Added by ${esc(graph.createdBy)}` : ''}${graph.relatedNoteHeading ? ` · Related note: ${esc(graph.relatedNoteHeading)}` : ''}</p>
+    <p class="graph-summary" id="tgs-${id}">${esc(graph.summary)}</p>
+    ${graph.note ? `<p class="graph-meta">Note: ${esc(graph.note)}</p>` : ''}
+    <div class="record-row">
+      <button class="button button-gold button-small graph-button" type="button" data-action="graph-play" data-graph="${id}" aria-describedby="tgs-${id}">Play graph sound</button>
+      ${speak}${manage}
+    </div>
+    <p class="microcopy graph-status" id="graph-status-${id}" role="status" aria-live="polite"></p>
+    <details class="graph-values"><summary>Show the values (${(graph.points || []).length} points)</summary>
+      <table><caption>Values for ${esc(graph.title)}</caption><thead><tr><th scope="col">${esc(graph.xLabel || 'x')}</th><th scope="col">${esc(graph.yLabel || 'y')}</th></tr></thead><tbody>${rows}</tbody></table>
+    </details>
+  </article>`;
+}
+function graphStatus(id, message) {
+  const node = document.getElementById(`graph-status-${id}`);
+  if (node) node.textContent = message;
+}
+function setGraphButton(id, playing) {
+  const button = document.querySelector(`[data-action="graph-play"][data-graph="${CSS.escape(id)}"]`);
+  if (button) button.textContent = playing ? 'Stop graph sound' : 'Play graph sound';
+}
+function stopGraphSound() {
+  if (typeof window.speechSynthesis !== 'undefined') window.speechSynthesis.cancel();
+  const current = state.graphAudio;
+  state.graphAudio = null;
+  if (!current) return;
+  current.audio.pause();
+  current.audio.removeAttribute('src');
+  setGraphButton(current.id, false);
+}
+async function toggleGraphSound(graphId) {
+  const graph = (state.lecture.graphs || []).find((item) => item.id === graphId);
+  if (!graph) return;
+  if (state.graphAudio?.id === graphId) { stopGraphSound(); graphStatus(graphId, 'Graph sound stopped.'); return; }
+  stopGraphSound();
+  state.audioElement?.pause();
+  graphStatus(graphId, 'Loading the graph sound.');
+  const key = `graph:${graph.soundAssetId}`;
+  let url = state.mediaUrls.get(key);
+  if (!url) { url = await apiMedia(graph.soundAssetId); state.mediaUrls.set(key, url); }
+  const audio = new Audio(url);
+  state.graphAudio = { id: graphId, audio };
+  audio.addEventListener('ended', () => { if (state.graphAudio?.audio === audio) { state.graphAudio = null; setGraphButton(graphId, false); graphStatus(graphId, 'Graph sound finished.'); } });
+  setGraphButton(graphId, true);
+  graphStatus(graphId, `Playing. It lasts about ${Math.round(graph.soundDurationSec || 0)} seconds.`);
+  try { await audio.play(); }
+  catch { stopGraphSound(); graphStatus(graphId, 'The graph sound could not be played here. Read the description instead.'); }
+}
+function toggleGraphSpeech(graphId) {
+  const graph = (state.lecture.graphs || []).find((item) => item.id === graphId);
+  if (!graph || typeof window.speechSynthesis === 'undefined') return;
+  const button = document.querySelector(`[data-action="graph-speak"][data-graph="${CSS.escape(graphId)}"]`);
+  if (window.speechSynthesis.speaking && button?.dataset.speaking === 'yes') { window.speechSynthesis.cancel(); return; }
+  stopGraphSound();
+  state.audioElement?.pause();
+  const utterance = new window.SpeechSynthesisUtterance(`${graph.title}. ${graph.summary}`);
+  const reset = () => { if (button) { button.dataset.speaking = ''; button.textContent = 'Read the description aloud'; } graphStatus(graphId, ''); };
+  utterance.onend = utterance.onerror = reset;
+  if (button) { button.dataset.speaking = 'yes'; button.textContent = 'Stop reading'; }
+  graphStatus(graphId, 'Reading the description aloud with the voice on this device.');
+  window.speechSynthesis.speak(utterance);
 }
 function startRecording() {
   if (!isApiMode()) return toast('Join a connected class before recording. This class is not connected.');
@@ -2069,6 +2259,11 @@ document.addEventListener('click', async (event) => {
     }
     else if (action === 'flag-resolve') await resolveFlag(actionNode.dataset.flagId, actionNode.dataset.outcome);
     else if (action === 'load-newer') await loadNewerVersion();
+    else if (action === 'graph-add') { state.graphEdit = null; showModal('graph'); }
+    else if (action === 'graph-edit') { state.graphEdit = (state.lecture.graphs || []).find((item) => item.id === actionNode.dataset.graph) || null; if (state.graphEdit) showModal('graph'); }
+    else if (action === 'graph-remove') await removeGraph(actionNode.dataset.graph);
+    else if (action === 'graph-play') await toggleGraphSound(actionNode.dataset.graph);
+    else if (action === 'graph-speak') toggleGraphSpeech(actionNode.dataset.graph);
     else if (action === 'photo-auto') await photoAuto(actionNode.dataset.photo);
     else if (action === 'photo-remove') await removePhoto(actionNode.dataset.photo);
     else if (action === 'marker-add') addMarker(actionNode.dataset.segment);
@@ -2120,6 +2315,7 @@ document.addEventListener('submit', async (event) => {
   if (event.target.id === 'join-form') { event.preventDefault(); await joinClass(); }
   if (event.target.id === 'lecture-form') { event.preventDefault(); await createLecture(); }
   if (event.target.id === 'subject-form') { event.preventDefault(); await createSubject(); }
+  if (event.target.id === 'graph-form') { event.preventDefault(); await saveGraph(); }
   if (event.target.id === 'flag-form') { event.preventDefault(); await createFlag(); }
   if (event.target.classList?.contains('photo-edit-form')) { event.preventDefault(); await savePhotoEdit(event.target.dataset.photo); }
 });
