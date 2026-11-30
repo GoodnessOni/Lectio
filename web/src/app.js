@@ -17,9 +17,10 @@ const state = {
   token: localStorage.getItem(STORE.token) || '',
   memberToken: localStorage.getItem(STORE.memberToken) || '',
   role: 'member',
-  subjects: [],
+  courses: [],
+  courseEdit: null,
   members: [],
-  lessonSubjectId: '',
+  lessonCourseId: '',
   review: null,
   flags: [],
   photoTried: new Set(),
@@ -143,16 +144,25 @@ function formatDate(dateString) {
 }
 const ROLE_LABELS = { owner:'Owner', editor:'Editor', member:'Member' };
 const ROLE_HELP = {
-  owner: 'You can record and study, publish notes, add subjects, invite classmates, and give classmates the editor role.',
-  editor: 'You can record and study, publish notes, add subjects and invite classmates.',
+  owner: 'You can record and study, publish notes, add courses, invite classmates, and give classmates the editor role.',
+  editor: 'You can record and study, publish notes, add courses and invite classmates.',
   member: 'You can record, upload and study every lesson. Editors publish the shared notes.'
 };
+const DAY_NAMES = { mon:'Monday', tue:'Tuesday', wed:'Wednesday', thu:'Thursday', fri:'Friday', sat:'Saturday', sun:'Sunday' };
+const DAY_ORDER = Object.keys(DAY_NAMES);
+function formatSlot(slot) {
+  const when = `${DAY_NAMES[slot.day] || slot.day} ${slot.start} to ${slot.end}`;
+  return slot.venue ? `${when}, ${slot.venue}` : when;
+}
+function classSubline(info) {
+  return [info?.level, info?.department, info?.session].filter(Boolean).join('. ');
+}
 function canPublish() { return state.role === 'editor' || state.role === 'owner'; }
 function isOwner() { return state.role === 'owner'; }
-// Take the class, subjects, lessons and the caller's role from a GET /v1/classes/{id} reply.
+// Take the class, courses, lessons and the caller's role from a GET /v1/classes/{id} reply.
 function applyClassData(data) {
   state.classInfo = data.class || state.classInfo;
-  state.subjects = data.subjects || [];
+  state.courses = data.courses || data.subjects || [];
   state.remoteLectures = data.lectures || [];
   state.role = data.me?.role || 'member';
   if (state.classInfo?.inviteToken) state.token = state.classInfo.inviteToken;
@@ -300,7 +310,7 @@ function renderWorkspaceShell(content) {
   ];
   if (canPublish() && (state.lecture?.review?.available || state.view === 'review')) nav.splice(3, 0, ['review', 'Review draft']);
   if (canPublish()) nav.push(['people','People and roles']);
-  const courseLabel = state.classInfo?.title || 'Your class';
+  const courseLabel = state.classInfo?.name || state.classInfo?.title || 'Your class';
   return `
     <div class="workspace-rail">
       <div class="rail-course"><strong>${esc(courseLabel)}</strong><span class="role-pill" data-role="${esc(state.role)}">Your role: ${esc(ROLE_LABELS[state.role] || 'Member')}</span></div>
@@ -328,8 +338,8 @@ function renderViewContent() {
 function renderWorkspaceHeader(title, sub, actions = '') {
   const inLesson = ['notes','capture','quiz','offline','review'].includes(state.view) && state.lecture;
   const context = inLesson
-    ? [state.lecture.subjectCode, state.classInfo?.title].filter(Boolean).join('. ')
-    : (state.classInfo?.title || '');
+    ? [state.lecture.courseCode || state.lecture.subjectCode, state.classInfo?.name || state.classInfo?.title].filter(Boolean).join('. ')
+    : (state.classInfo?.name || state.classInfo?.title || '');
   return `<div class="workspace-head"><div>${context ? `<p class="workspace-context">${esc(context)}</p>` : ''}<h1>${title}</h1><p>${sub}</p></div><div class="head-actions">${actions}</div></div>`;
 }
 function renderAudioDock() {
@@ -374,28 +384,46 @@ function renderLessonRow(lecture) {
   const detail = count == null ? formatDate(lecture.lectureDate) : `${formatDate(lecture.lectureDate)}. ${count} ${count === 1 ? 'recording' : 'recordings'}`;
   return `<div class="lecture-row"><button class="lecture-open" data-action="open-lecture" data-id="${esc(lecture.id)}"><h3>${esc(lecture.title)}</h3><p>${detail}</p></button><div class="row-status">${esc(lectureStatusLabel(lecture.status))}</div></div>`;
 }
+function renderCourseMeta(course) {
+  const bits = [];
+  if (course.lecturer) bits.push(`Lecturer: ${esc(course.lecturer)}`);
+  if (course.units != null) bits.push(`${esc(course.units)} ${Number(course.units) === 1 ? 'unit' : 'units'}`);
+  const times = (course.schedule || []).map((slot) => `<li>${esc(formatSlot(slot))}</li>`).join('');
+  return `${bits.length ? `<p class="course-meta">${bits.join('. ')}</p>` : ''}${times ? `<ul class="course-times" aria-label="Weekly times for ${esc(course.code)}">${times}</ul>` : ''}`;
+}
+function renderTimetable() {
+  const entries = [];
+  for (const course of state.courses) for (const slot of course.schedule || []) entries.push({ course, slot });
+  if (!entries.length) return '';
+  entries.sort((a, b) => DAY_ORDER.indexOf(a.slot.day) - DAY_ORDER.indexOf(b.slot.day) || a.slot.start.localeCompare(b.slot.start));
+  const days = DAY_ORDER.filter((day) => entries.some((entry) => entry.slot.day === day));
+  const body = days.map((day) => `<div class="timetable-day"><h3>${esc(DAY_NAMES[day])}</h3><ul>${entries.filter((entry) => entry.slot.day === day).map(({ course, slot }) => `<li><span class="timetable-time">${esc(slot.start)} to ${esc(slot.end)}</span> <b>${esc(course.code)}</b>${slot.venue ? ` <span class="timetable-venue">${esc(slot.venue)}</span>` : ''}</li>`).join('')}</ul></div>`).join('');
+  return `<aside class="side-note timetable" aria-labelledby="timetable-heading"><span class="note-heading" id="timetable-heading">Weekly timetable</span>${body}</aside>`;
+}
 function renderOverview() {
   const rows = lessonRows();
-  const subjects = state.subjects.length ? state.subjects : [{ id:'', code:state.classInfo?.courseCode || 'Course', title:state.classInfo?.title || '' }];
-  const firstId = subjects[0].id;
-  const actions = `${canPublish() ? '<button class="button button-quiet button-small" data-action="subject-create">Add a subject</button>' : ''}<button class="button button-gold button-small" data-action="lecture-create">Add a lesson <span aria-hidden="true">＋</span></button>`;
-  const sub = `Signed in as ${esc(state.memberName || 'a class member')}. ${esc(ROLE_LABELS[state.role] || 'Member')}.`;
-  const groups = subjects.map((subject) => {
-    const own = rows.filter((row) => (row.subjectId || firstId) === subject.id);
-    const heading = `${esc(subject.code)}${subject.title && subject.title !== subject.code ? ` <span class="subject-title">${esc(subject.title)}</span>` : ''}`;
-    return `<section class="subject-group" aria-labelledby="subject-${esc(subject.id || 'first')}">
-      <div class="section-title"><div><h2 id="subject-${esc(subject.id || 'first')}">${heading}</h2><p>${own.length} ${own.length === 1 ? 'lesson' : 'lessons'}. One published record for everyone in this class.</p></div><button class="button button-quiet button-small" data-action="lecture-create" data-subject-id="${esc(subject.id)}">Add a lesson here</button></div>
-      <div class="lecture-list">${own.length ? own.map(renderLessonRow).join('') : `<div class="empty-state"><h3>No lessons in this subject yet.</h3><p>Create the first lesson, then invite classmates to contribute recordings.</p></div>`}</div>
+  const courses = state.courses;
+  const firstId = courses[0]?.id || '';
+  const actions = `${canPublish() ? '<button class="button button-quiet button-small" data-action="course-create">Add a course</button>' : ''}${courses.length ? '<button class="button button-gold button-small" data-action="lecture-create">Add a lesson <span aria-hidden="true">＋</span></button>' : ''}`;
+  const subline = classSubline(state.classInfo);
+  const sub = `${subline ? `${esc(subline)}. ` : ''}Signed in as ${esc(state.memberName || 'a class member')}. ${esc(ROLE_LABELS[state.role] || 'Member')}.`;
+  const groups = courses.map((course) => {
+    const own = rows.filter((row) => (row.courseId || row.subjectId || firstId) === course.id);
+    const heading = `${esc(course.code)}${course.title && course.title !== course.code ? ` <span class="subject-title">${esc(course.title)}</span>` : ''}`;
+    return `<section class="subject-group" aria-labelledby="course-${esc(course.id)}">
+      <div class="section-title"><div><h2 id="course-${esc(course.id)}">${heading}</h2>${renderCourseMeta(course)}<p>${own.length} ${own.length === 1 ? 'lesson' : 'lessons'}. One published record for everyone in this class.</p></div><div class="row-actions"><button class="button button-quiet button-small" data-action="lecture-create" data-course-id="${esc(course.id)}">Add a lesson here</button>${canPublish() ? `<button class="button button-quiet button-small" data-action="course-edit" data-course-id="${esc(course.id)}">Edit course<span class="sr-only"> ${esc(course.code)}</span></button>` : ''}</div></div>
+      <div class="lecture-list">${own.length ? own.map(renderLessonRow).join('') : `<div class="empty-state"><h3>No lessons in this course yet.</h3><p>Create the first lesson, then invite classmates to contribute recordings.</p></div>`}</div>
     </section>`;
-  }).join('');
+  }).join('') || `<section class="subject-group"><div class="empty-state"><h2>No courses yet.</h2><p>${canPublish() ? 'Add the courses your class takes this semester, each with its weekly times. Lessons are recorded inside a course.' : 'An editor or the owner adds the courses. Lessons are recorded inside a course.'}</p>${canPublish() ? '<button class="button button-gold button-small" type="button" data-action="course-create">Add the first course</button>' : ''}</div></section>`;
   const invite = canPublish()
     ? `<span class="note-heading">Class invitation</span><p>Send the invitation by WhatsApp, copy the link, or show a QR code. They join as members and can record and study straight away. You can give a classmate the editor role later.</p><button class="button button-gold button-small" type="button" data-action="share-open">Share with classmates</button>`
     : `<span class="note-heading">Bringing in classmates</span><p>Ask an editor or the owner for the class invitation.</p>`;
-  return `${renderWorkspaceHeader(esc(state.classInfo?.title || 'Class home'), sub, actions)}
+  return `${renderWorkspaceHeader(esc(state.classInfo?.name || state.classInfo?.title || 'Class home'), sub, actions)}
     <div class="overview-grid">
       <div class="subject-list">${groups}</div>
       <div class="side-stack">
         <aside class="side-note" aria-labelledby="role-heading"><span class="note-heading" id="role-heading">Your role: ${esc(ROLE_LABELS[state.role] || 'Member')}</span><p>${esc(ROLE_HELP[state.role] || ROLE_HELP.member)}</p></aside>
+        ${renderTimetable()}
         <aside class="side-note">${invite}</aside>
       </div>
     </div>`;
@@ -997,9 +1025,9 @@ function showModal(kind) {
     title.textContent = 'Try Lectio';
     eyebrow.textContent = 'GET STARTED';
     if (!isApiMode()) {
-      body.innerHTML = `<div class="service-notice" role="status"><p class="service-state-kicker">CLASS CONNECTION</p><strong>Connect Lectio to your class.</strong><p>The shared class service is not available at this address yet. Once it is connected, you can join with your class invitation or create a course. You will not need a separate account.</p><button type="button" class="service-text-link" data-action="modal-settings">Connection details <span aria-hidden="true">↗</span></button></div>`;
+      body.innerHTML = `<div class="service-notice" role="status"><p class="service-state-kicker">CLASS CONNECTION</p><strong>Connect Lectio to your class.</strong><p>The shared class service is not available at this address yet. Once it is connected, you can join with your class invitation or create a class. You will not need a separate account.</p><button type="button" class="service-text-link" data-action="modal-settings">Connection details <span aria-hidden="true">↗</span></button></div>`;
     } else {
-      body.innerHTML = `<div class="start-options"><button type="button" class="button button-gold" data-action="start-join">Join a class <span>↗</span></button><button type="button" class="button button-quiet" data-action="start-create">Create a class <span>＋</span></button><p class="modal-foot">Use your class invitation or create a course workspace. There is no separate account signup.</p></div>`;
+      body.innerHTML = `<div class="start-options"><button type="button" class="button button-gold" data-action="start-join">Join a class <span>↗</span></button><button type="button" class="button button-quiet" data-action="start-create">Create a class <span>＋</span></button><p class="modal-foot">Use your class invitation or create a class for your student group. There is no separate account signup.</p></div>`;
     }
   } else if (kind === 'app-status') {
     title.textContent = 'Install Lectio';
@@ -1016,18 +1044,18 @@ function showModal(kind) {
     }
   } else if (kind === 'create') {
     title.textContent = 'Create a class';
-    eyebrow.textContent = 'START A COURSE';
+    eyebrow.textContent = 'START A CLASS';
     if (!isApiMode()) {
-      body.innerHTML = `<div class="service-notice" role="status"><strong>This site cannot create a shared class yet.</strong><p>The class service has not been connected, so a class created here would not be visible to students. Ask the person maintaining Lectio to complete the connection.</p><button type="button" class="service-text-link" data-action="modal-settings">Connection details <span aria-hidden="true">↗</span></button></div><p class="modal-foot">Once connected, a class representative can create the course and share its invitation. Students do not need separate accounts.</p>`;
+      body.innerHTML = `<div class="service-notice" role="status"><strong>This site cannot create a shared class yet.</strong><p>The class service has not been connected, so a class created here would not be visible to students. Ask the person maintaining Lectio to complete the connection.</p><button type="button" class="service-text-link" data-action="modal-settings">Connection details <span aria-hidden="true">↗</span></button></div><p class="modal-foot">Once connected, a class representative can create the class and share its invitation. Students do not need separate accounts.</p>`;
     } else {
-      body.innerHTML = `<form class="modal-form" id="create-form"><label><span class="field-label">Course code</span><input class="input" id="create-code" required placeholder="Enter course code" maxlength="32"/></label><label><span class="field-label">Course title</span><input class="input" id="create-title" required placeholder="Enter course title" maxlength="100"/></label><label><span class="field-label">Your display name</span><input class="input" id="create-name" required value="${esc(state.memberName)}" maxlength="60"/></label><button class="button button-gold" type="submit">Create class <span>↗</span></button></form><p class="modal-foot">You become the class owner. Classmates join with an invitation as members, and you can give them the editor role later. Share the invitation only with students who should have access.</p>`;
+      body.innerHTML = `<form class="modal-form" id="create-form"><label><span class="field-label">Class name</span><input class="input" id="create-name-of-class" required placeholder="For example 300L Systems Engineering, Class of 2029" maxlength="120"/></label><div class="form-pair"><label><span class="field-label">Level (optional)</span><input class="input" id="create-level" placeholder="300L" maxlength="40"/></label><label><span class="field-label">Session (optional)</span><input class="input" id="create-session" placeholder="2025/2026" maxlength="40"/></label></div><label><span class="field-label">Department (optional)</span><input class="input" id="create-department" placeholder="Systems Engineering" maxlength="120"/></label><label><span class="field-label">Your display name</span><input class="input" id="create-name" required value="${esc(state.memberName)}" maxlength="60"/></label><button class="button button-gold" type="submit">Create class <span>↗</span></button></form><p class="modal-foot">Next you add the courses your class takes, each with its weekly times. You become the class owner. Classmates join with an invitation as members, and you can give them the editor role later. Share the invitation only with students who should have access.</p>`;
     }
   } else if (kind === 'lecture') {
     title.textContent = 'Add a lesson';
     eyebrow.textContent = 'NEW LESSON';
-    const wanted = state.lessonSubjectId || state.subjects[0]?.id || '';
-    const picker = state.subjects.length > 1
-      ? `<label><span class="field-label">Subject</span><select class="input" id="lecture-subject">${state.subjects.map((subject) => `<option value="${esc(subject.id)}" ${subject.id === wanted ? 'selected' : ''}>${esc(subject.code)}${subject.title ? ` ${esc(subject.title)}` : ''}</option>`).join('')}</select></label>`
+    const wanted = state.lessonCourseId || state.courses[0]?.id || '';
+    const picker = state.courses.length > 1
+      ? `<label><span class="field-label">Course</span><select class="input" id="lecture-course">${state.courses.map((course) => `<option value="${esc(course.id)}" ${course.id === wanted ? 'selected' : ''}>${esc(course.code)}${course.title ? ` ${esc(course.title)}` : ''}</option>`).join('')}</select></label>`
       : '';
     body.innerHTML = `<form class="modal-form" id="lecture-form"><label><span class="field-label">Lesson title</span><input class="input" id="lecture-title" required placeholder="Enter the lesson title" maxlength="120"/></label>${picker}<label><span class="field-label">Lecture date</span><input class="input" id="lecture-date" type="date" required value="${new Date().toISOString().slice(0,10)}"/></label><button class="button button-gold" type="submit">Create lesson <span>↗</span></button></form><p class="modal-foot">Anyone in the class can add a lesson. Same-lesson recordings are grouped manually. Lectio will not guess duplicates or merge lectures.</p>`;
   } else if (kind === 'share') {
@@ -1044,10 +1072,12 @@ function showModal(kind) {
     title.textContent = edit ? 'Change this graph' : 'Add a graph';
     eyebrow.textContent = 'GRAPH';
     body.innerHTML = renderGraphForm(edit);
-  } else if (kind === 'subject') {
-    title.textContent = 'Add a subject';
-    eyebrow.textContent = 'NEW SUBJECT';
-    body.innerHTML = `<form class="modal-form" id="subject-form"><label><span class="field-label">Course code</span><input class="input" id="subject-code" required placeholder="For example MEE 305" maxlength="32"/></label><label><span class="field-label">Course title</span><input class="input" id="subject-title" required placeholder="For example Thermodynamics" maxlength="100"/></label><button class="button button-gold" type="submit">Add subject <span>↗</span></button></form><p class="modal-foot">Editors and the owner add subjects. Lessons are grouped under their subject.</p>`;
+  } else if (kind === 'course') {
+    const edit = state.courseEdit;
+    const first = !edit && !state.courses.length;
+    title.textContent = edit ? 'Change this course' : (first ? 'Add your first course' : 'Add a course');
+    eyebrow.textContent = edit ? 'COURSE' : 'NEW COURSE';
+    body.innerHTML = renderCourseForm(edit);
   }
   modal.hidden = false;
   setTimeout(() => $('#modal input')?.focus(), 30);
@@ -1072,10 +1102,12 @@ document.addEventListener('keydown', (event) => {
   else if (!modal.contains(document.activeElement)) { event.preventDefault(); first.focus(); }
 });
 async function createClass(form) {
-  const courseCode = $('#create-code')?.value.trim() || '';
-  const title = $('#create-title')?.value.trim() || '';
+  const name = $('#create-name-of-class')?.value.trim() || '';
+  const level = $('#create-level')?.value.trim() || '';
+  const department = $('#create-department')?.value.trim() || '';
+  const session = $('#create-session')?.value.trim() || '';
   const displayName = $('#create-name')?.value.trim() || '';
-  if (!courseCode || !title || !displayName) return;
+  if (!name || !displayName) return;
   if (!isApiMode()) {
     showInlineError('Lectio cannot create a shared class on this installation yet. Ask the person maintaining Lectio to connect the class service, then try again.');
     return;
@@ -1083,10 +1115,10 @@ async function createClass(form) {
   state.memberName = displayName;
   localStorage.setItem(STORE.name, displayName);
   try {
-    const result = await apiRequest('/v1/classes', { method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify({ courseCode, title, createdByDisplayName: displayName }), noInviteToken:true });
+    const result = await apiRequest('/v1/classes', { method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify({ name, level: level || null, department: department || null, session: session || null, createdByDisplayName: displayName }), noInviteToken:true });
     state.classInfo = result.class;
     state.token = result.class.inviteToken;
-    state.subjects = result.subject ? [result.subject] : [];
+    state.courses = result.courses || [];
     state.members = [];
     saveMember(result.member);
     localStorage.setItem(STORE.classId, state.classInfo.id);
@@ -1098,7 +1130,9 @@ async function createClass(form) {
     state.extraPhotos = [];
     closeModal();
     setView('workspace');
-    toast('Your class is ready. Share its invitation with classmates.');
+    toast('Your class is ready. Add its courses next.');
+    state.courseEdit = null;
+    showModal('course');
   } catch (error) { showInlineError(error.message); }
 }
 async function joinClass() {
@@ -1196,16 +1230,72 @@ async function restoreSavedClass() {
   }
 }
 
-async function createSubject() {
-  const code = $('#subject-code').value.trim();
-  const title = $('#subject-title').value.trim();
-  if (!code || !title) return;
+const COURSE_MAX_TIMES = 14;
+function scheduleRowHtml(slot = {}) {
+  const day = slot.day || 'mon';
+  return `<div class="schedule-row" data-schedule-row><label><span class="field-label">Day</span><select class="input" data-slot="day">${DAY_ORDER.map((d) => `<option value="${d}" ${d === day ? 'selected' : ''}>${DAY_NAMES[d]}</option>`).join('')}</select></label><label><span class="field-label">Starts</span><input class="input" type="time" data-slot="start" required value="${esc(slot.start || '08:00')}"/></label><label><span class="field-label">Ends</span><input class="input" type="time" data-slot="end" required value="${esc(slot.end || '10:00')}"/></label><label><span class="field-label">Venue (optional)</span><input class="input" data-slot="venue" maxlength="120" placeholder="Room or hall" value="${esc(slot.venue || '')}"/></label><button class="button button-quiet button-small" type="button" data-action="course-remove-time">Remove<span class="sr-only"> this time</span></button></div>`;
+}
+function renderCourseForm(edit) {
+  const slots = edit ? (edit.schedule || []) : [];
+  const first = !edit && !state.courses.length;
+  return `<form class="modal-form" id="course-form">
+    ${first ? '<p class="modal-lead">Your class is ready. Add the courses it takes this semester. You can add more at any time.</p>' : ''}
+    <div class="form-pair"><label><span class="field-label">Course code</span><input class="input" id="course-code" required placeholder="For example GET 305" maxlength="40" value="${esc(edit?.code || '')}"/></label><label><span class="field-label">Units (optional)</span><input class="input" id="course-units" type="number" min="0" max="30" step="1" inputmode="numeric" placeholder="3" value="${edit?.units ?? ''}"/></label></div>
+    <label><span class="field-label">Course title</span><input class="input" id="course-title" required placeholder="For example Engineering Statistics and Data Analytics" maxlength="200" value="${esc(edit?.title || '')}"/></label>
+    <label><span class="field-label">Lecturer (optional)</span><input class="input" id="course-lecturer" placeholder="Name of the lecturer" maxlength="120" value="${esc(edit?.lecturer || '')}"/></label>
+    <fieldset class="schedule-fieldset"><legend class="field-label">Weekly times</legend><div id="schedule-rows">${slots.map(scheduleRowHtml).join('')}</div><button class="button button-quiet button-small" type="button" data-action="course-add-time">Add a weekly time</button></fieldset>
+    <div class="form-actions"><button class="button button-gold" type="submit" data-submit="done">${edit ? 'Save course' : 'Add course'} <span>↗</span></button>${edit ? '' : '<button class="button button-quiet" type="submit" data-submit="more">Add and enter another</button>'}${edit && state.role !== 'member' ? '<button class="button button-quiet button-danger" type="button" data-action="course-delete">Remove course</button>' : ''}</div>
+  </form><p class="modal-foot">Editors and the owner add courses. Lessons are recorded inside a course, and the weekly times appear on the class home.</p>`;
+}
+function readCourseForm() {
+  const rows = $$('[data-schedule-row]').map((row) => ({
+    day: row.querySelector('[data-slot="day"]').value,
+    start: row.querySelector('[data-slot="start"]').value,
+    end: row.querySelector('[data-slot="end"]').value,
+    venue: row.querySelector('[data-slot="venue"]').value.trim() || null
+  }));
+  const units = $('#course-units').value.trim();
+  return {
+    code: $('#course-code').value.trim(),
+    title: $('#course-title').value.trim(),
+    units: units === '' ? null : Number(units),
+    lecturer: $('#course-lecturer').value.trim() || null,
+    schedule: rows
+  };
+}
+async function saveCourse(more) {
+  const body = readCourseForm();
+  if (!body.code || !body.title) return;
+  for (const slot of body.schedule) {
+    if (!slot.start || !slot.end || slot.end <= slot.start) { showInlineError('Each weekly time must end after it starts.'); return; }
+  }
+  const edit = state.courseEdit;
+  const base = `/v1/classes/${encodeURIComponent(state.classInfo.id)}/courses`;
   try {
-    const result = await apiRequest(`/v1/classes/${encodeURIComponent(state.classInfo.id)}/subjects`, { method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({ code, title }) });
-    state.subjects = [...state.subjects, result.subject];
+    const result = edit
+      ? await apiRequest(`/v1/courses/${encodeURIComponent(edit.id)}`, { method:'PATCH', headers:{'Content-Type':'application/json'}, body:JSON.stringify(body) })
+      : await apiRequest(base, { method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify(body) });
+    state.courses = edit ? state.courses.map((course) => course.id === edit.id ? result.course : course) : [...state.courses, result.course];
+    render();
+    if (more && !edit) {
+      state.courseEdit = null;
+      showModal('course');
+      toast(`${result.course.code} added. Enter the next course.`);
+    } else {
+      closeModal();
+      toast(edit ? `${result.course.code} saved.` : `${result.course.code} added to this class.`);
+    }
+  } catch (error) { showInlineError(error.message); }
+}
+async function deleteCourse() {
+  const edit = state.courseEdit;
+  if (!edit) return;
+  try {
+    await apiRequest(`/v1/courses/${encodeURIComponent(edit.id)}`, { method:'DELETE' });
+    state.courses = state.courses.filter((course) => course.id !== edit.id);
     closeModal();
     render();
-    toast(`${result.subject.code} added to this class.`);
+    toast(`${edit.code} removed from this class.`);
   } catch (error) { showInlineError(error.message); }
 }
 async function createLecture() {
@@ -1219,12 +1309,12 @@ async function createLecture() {
   try {
     let lecture;
     if (isApiMode()) {
-      const result = await apiRequest(`/v1/classes/${encodeURIComponent(state.classInfo.id)}/lectures`, { method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({ title, lectureDate, ...($('#lecture-subject')?.value || state.lessonSubjectId || state.subjects[0]?.id ? { subjectId:$('#lecture-subject')?.value || state.lessonSubjectId || state.subjects[0]?.id } : {}) }) });
+      const result = await apiRequest(`/v1/classes/${encodeURIComponent(state.classInfo.id)}/lectures`, { method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({ title, lectureDate, ...($('#lecture-course')?.value || state.lessonCourseId || state.courses[0]?.id ? { courseId:$('#lecture-course')?.value || state.lessonCourseId || state.courses[0]?.id } : {}) }) });
       lecture = result.lecture;
     }
     releaseMediaUrls();
     state.lecture = lecture;
-    const summary = { id:lecture.id, title:lecture.title, lectureDate:lecture.lectureDate, status:lecture.status, revision:lecture.revision, subjectId:lecture.subjectId, recordings:lecture.recordings || [] };
+    const summary = { id:lecture.id, title:lecture.title, lectureDate:lecture.lectureDate, status:lecture.status, revision:lecture.revision, courseId:lecture.courseId, subjectId:lecture.subjectId, recordings:lecture.recordings || [] };
     if (isApiMode()) {
       state.remoteLectures = [summary, ...state.remoteLectures.filter((row) => row.id !== lecture.id)];
     }
@@ -2051,7 +2141,7 @@ function leaveClass() {
   state.token = '';
   state.memberToken = '';
   state.role = 'member';
-  state.subjects = [];
+  state.courses = [];
   state.members = [];
   state.classInfo = null;
   state.lecture = null;
@@ -2285,8 +2375,16 @@ document.addEventListener('click', async (event) => {
     else if (action === 'create-open') showModal('create');
     else if (action === 'modal-close') closeModal();
     else if (action === 'view') { setView(actionNode.dataset.view); if (state.view === 'people') await loadMembers(); if (state.view === 'review') await loadReview(); if (state.view === 'notes') await loadFlags(); }
-    else if (action === 'lecture-create') { state.lessonSubjectId = actionNode.dataset.subjectId || ''; showModal('lecture'); }
-    else if (action === 'subject-create') showModal('subject');
+    else if (action === 'lecture-create') { state.lessonCourseId = actionNode.dataset.courseId || ''; showModal('lecture'); }
+    else if (action === 'course-create') { state.courseEdit = null; showModal('course'); }
+    else if (action === 'course-edit') { state.courseEdit = state.courses.find((course) => course.id === actionNode.dataset.courseId) || null; if (state.courseEdit) showModal('course'); }
+    else if (action === 'course-add-time') {
+      const rows = $('#schedule-rows');
+      if (rows.children.length >= COURSE_MAX_TIMES) { toast(`A course can have at most ${COURSE_MAX_TIMES} weekly times.`); }
+      else { rows.insertAdjacentHTML('beforeend', scheduleRowHtml()); rows.lastElementChild.querySelector('select')?.focus(); }
+    }
+    else if (action === 'course-remove-time') { const row = actionNode.closest('[data-schedule-row]'); const next = row.nextElementSibling || row.previousElementSibling; row.remove(); (next?.querySelector('select') || $('[data-action="course-add-time"]'))?.focus(); }
+    else if (action === 'course-delete') await deleteCourse();
     else if (action === 'flag-open') {
       const note = (state.lecture.notes?.sections || []).find((item) => item.id === actionNode.dataset.note);
       if (note) { state.flagTarget = note; showModal('flag'); }
@@ -2352,7 +2450,7 @@ document.addEventListener('submit', async (event) => {
   if (event.target.id === 'create-form') { event.preventDefault(); await createClass(event.target); }
   if (event.target.id === 'join-form') { event.preventDefault(); await joinClass(); }
   if (event.target.id === 'lecture-form') { event.preventDefault(); await createLecture(); }
-  if (event.target.id === 'subject-form') { event.preventDefault(); await createSubject(); }
+  if (event.target.id === 'course-form') { event.preventDefault(); await saveCourse(event.submitter?.dataset.submit === 'more'); }
   if (event.target.id === 'graph-form') { event.preventDefault(); await saveGraph(); }
   if (event.target.id === 'flag-form') { event.preventDefault(); await createFlag(); }
   if (event.target.classList?.contains('photo-edit-form')) { event.preventDefault(); await savePhotoEdit(event.target.dataset.photo); }

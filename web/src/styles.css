@@ -1913,3 +1913,31 @@ select.input { appearance: auto; }
 .pwa-update .button { min-height: var(--tap); }
 .pwa-update .button-quiet { color: #fffefa; border-color: rgba(255,255,255,.5); background: transparent; }
 @media (display-mode: standalone) { .coco-app-button { display: none; } }
+
+/* Class > Courses: course details, weekly times and the timetable. */
+.form-pair { display: grid; grid-template-columns: 1fr 1fr; gap: 14px; }
+.modal-lead { margin: 0; color: #33352f; font-size: var(--fs-sm); line-height: 1.6; }
+.schedule-fieldset { border: 1px solid var(--line-strong); border-radius: 8px; padding: 12px 14px 14px; margin: 0; display: grid; gap: 12px; min-width: 0; }
+.schedule-fieldset legend { padding: 0 6px; }
+#schedule-rows { display: grid; gap: 12px; }
+.schedule-row { display: grid; grid-template-columns: minmax(0, 1.2fr) minmax(0, 1fr) minmax(0, 1fr); gap: 10px; align-items: end; padding-bottom: 12px; border-bottom: 1px solid var(--line); }
+.schedule-row label:nth-of-type(4) { grid-column: 1 / 3; }
+.schedule-row > .button { justify-self: start; }
+.form-actions { display: flex; flex-wrap: wrap; gap: 10px; align-items: center; }
+.button-danger { color: #9b2d20; border-color: #9b2d20; background: transparent; }
+.course-meta { margin: 6px 0 0; color: #33352f; font-size: var(--fs-sm); }
+.course-times { list-style: none; margin: 8px 0 4px; padding: 0; display: flex; flex-wrap: wrap; gap: 6px 10px; }
+.course-times li { background: #fffaf0; border: 1px solid var(--line-strong); border-radius: 999px; padding: 3px 12px; font-size: var(--fs-xs); color: #33352f; }
+.row-actions { display: flex; flex-wrap: wrap; gap: 8px; justify-content: flex-end; }
+.timetable-day h3 { margin: 14px 0 4px; font-size: var(--fs-sm); color: #33352f; }
+.timetable-day ul { list-style: none; margin: 0; padding: 0; }
+.timetable-day li { font-size: var(--fs-sm); line-height: 1.55; color: #33352f; padding: 2px 0; }
+.timetable-time { font-variant-numeric: tabular-nums; color: #565850; }
+.timetable-venue { color: #565850; }
+@media (max-width: 560px) {
+  .form-pair { grid-template-columns: 1fr; }
+  .schedule-row { grid-template-columns: 1fr 1fr; }
+  .schedule-row label:first-of-type, .schedule-row label:nth-of-type(4) { grid-column: 1 / 3; }
+  .section-title { flex-direction: column; align-items: flex-start; }
+  .row-actions { justify-content: flex-start; }
+}
