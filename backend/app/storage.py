@@ -184,7 +184,11 @@ class SupabaseMediaStore:
 
     # -- helpers --
     def _object(self, name: str) -> str:
+        """Upload address (POST). Reads use the authenticated address, which is the documented one for private buckets."""
         return f"{self.base}/object/{self.bucket}/{name}"
+
+    def _read_url(self, name: str) -> str:
+        return f"{self.base}/object/authenticated/{self.bucket}/{name}"
 
     def _send(self, method: str, url: str, **kwargs) -> httpx.Response:
         try:
@@ -266,14 +270,14 @@ class SupabaseMediaStore:
     # -- reads --
     def get_bytes(self, rel_path: str) -> bytes:
         check_rel(rel_path)
-        response = self._send("GET", self._object(rel_path))
+        response = self._send("GET", self._read_url(rel_path))
         if response.status_code == 200:
             return response.content
         if response.status_code not in (400, 404):
             raise self._fail(response, "read a file")
         out = bytearray()
         for index in range(self.MAX_PARTS):
-            part = self._send("GET", self._object(self._part_name(rel_path, index)))
+            part = self._send("GET", self._read_url(self._part_name(rel_path, index)))
             if part.status_code in (400, 404):
                 break
             if part.status_code != 200:
@@ -285,7 +289,7 @@ class SupabaseMediaStore:
 
     def _download_to(self, name: str, handle) -> bool:
         try:
-            with self._client.stream("GET", self._object(name)) as response:
+            with self._client.stream("GET", self._read_url(name)) as response:
                 if response.status_code in (400, 404):
                     return False
                 if response.status_code != 200:

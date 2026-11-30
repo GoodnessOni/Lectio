@@ -62,7 +62,12 @@ class FakeSupabaseStorage:
             return self._reply(200, items[offset:offset + limit])
         if rest.startswith("object/"):
             tail = rest[len("object/"):]
+            authenticated = tail.startswith("authenticated/")
+            if authenticated:
+                tail = tail[len("authenticated/"):]
             bucket, _, name = tail.partition("/")
+            if request.method == "GET" and not authenticated:
+                return self._reply(400, {"message": "private buckets are read through the authenticated address"})
             if bucket not in self.buckets:
                 return self._reply(404, {"message": "Bucket not found"})
             if request.method == "DELETE" and not name:
