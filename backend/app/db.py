@@ -8,7 +8,7 @@ import threading
 from pathlib import Path
 from typing import Any, Iterable
 
-SCHEMA_VERSION = 6
+SCHEMA_VERSION = 7
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS schema_migrations (
@@ -223,7 +223,22 @@ def _migrate_v6(conn: sqlite3.Connection) -> None:
     _add_column(conn, "classes", "invite_changed_by", "TEXT")
 
 
-MIGRATIONS = [(2, _migrate_v2), (3, _migrate_v3), (4, _migrate_v4), (5, _migrate_v5), (6, _migrate_v6)]
+def _migrate_v7(conn: sqlite3.Connection) -> None:
+    """GraphSense: graphs made from typed numbers, each with a pre-rendered sound and a description."""
+    conn.execute(
+        "CREATE TABLE IF NOT EXISTS graphs ("
+        "id TEXT PRIMARY KEY, lecture_id TEXT NOT NULL, photo_id TEXT, title TEXT NOT NULL, "
+        "x_label TEXT, y_label TEXT, points_json TEXT NOT NULL, note TEXT, timestamp_sec REAL, "
+        "summary TEXT NOT NULL, asset_id TEXT NOT NULL, sound_duration_sec REAL NOT NULL, "
+        "created_by TEXT NOT NULL, created_at TEXT NOT NULL, "
+        "FOREIGN KEY (lecture_id) REFERENCES lectures(id) ON DELETE CASCADE)"
+    )
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_graphs_lecture ON graphs(lecture_id)")
+
+
+MIGRATIONS = [
+    (2, _migrate_v2), (3, _migrate_v3), (4, _migrate_v4), (5, _migrate_v5), (6, _migrate_v6), (7, _migrate_v7),
+]
 
 
 def _connect(path: Path) -> sqlite3.Connection:

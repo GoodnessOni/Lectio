@@ -345,10 +345,106 @@ def delete_photo(db: Database, media_dir, photo_id: str) -> None:
         return
     asset = asset_by_id(db, photo["asset_id"])
     db.execute("DELETE FROM photos WHERE id = ?", (photo_id,))
+    # A graph that sat next to this photo keeps its own moment if it had one, and is otherwise unplaced.
+    db.execute("UPDATE graphs SET photo_id = NULL WHERE photo_id = ?", (photo_id,))
     db.execute("DELETE FROM assets WHERE id = ?", (photo["asset_id"],))
     touch_lecture(db, photo["lecture_id"])
     if asset:
         storage.delete_path(media_dir, asset["rel_path"])
+
+
+MAX_GRAPHS_PER_LECTURE = 30
+
+
+def graphs_for(db: Database, lecture_id: str) -> list[dict]:
+    rows = db.execute("SELECT * FROM graphs WHERE lecture_id = ? ORDER BY created_at ASC, id ASC", (lecture_id,)).fetchall()
+    return [dict(r) for r in rows]
+
+
+def graph_by_id(db: Database, graph_id: str) -> dict | None:
+    row = db.execute("SELECT * FROM graphs WHERE id = ?", (graph_id,)).fetchone()
+    return dict(row) if row else None
+
+
+def add_graph(
+    db: Database, lecture_id: str, *, title: str, x_label: str | None, y_label: str | None, points: list[dict],
+    note: str | None, timestamp_sec: float | None, photo_id: str | None, summary: str, asset_id: str,
+    sound_duration_sec: float, created_by: str,
+) -> dict:
+    graph_id = new_id("gph")
+    db.execute(
+        "INSERT INTO graphs(id, lecture_id, photo_id, title, x_label, y_label, points_json, note, timestamp_sec, "
+        "summary, asset_id, sound_duration_sec, created_by, created_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+        (graph_id, lecture_id, photo_id, title, x_label, y_label, dumps(points), note, timestamp_sec, summary,
+         asset_id, sound_duration_sec, created_by, utc_now()),
+    )
+    touch_lecture(db, lecture_id)
+    return graph_by_id(db, graph_id)  # type: ignore[return-value]
+
+
+def update_graph(db: Database, graph_id: str, fields: dict) -> dict:
+    """fields uses column names. Only the keys given are changed."""
+    allowed = {"title", "x_label", "y_label", "points_json", "note", "timestamp_sec", "photo_id", "summary", "asset_id", "sound_duration_sec"}
+    assert set(fields) <= allowed
+    if fields:
+        sets = ", ".join(f"{name} = ?" for name in fields)
+        db.execute(f"UPDATE graphs SET {sets} WHERE id = ?", (*fields.values(), graph_id))
+    graph = graph_by_id(db, graph_id)
+    touch_lecture(db, graph["lecture_id"])  # type: ignore[index]
+    return graph  # type: ignore[return-value]
+
+
+def delete_graph(db: Database, media_dir, graph_id: str) -> None:
+    graph = graph_by_id(db, graph_id)
+    if graph is None:
+        return
+    asset = asset_by_id(db, graph["asset_id"])
+    db.execute("DELETE FROM graphs WHERE id = ?", (graph_id,))
+    db.execute("DELETE FROM assets WHERE id = ?", (graph["asset_id"],))
+    touch_lecture(db, graph["lecture_id"])
+    if asset:
+        storage.delete_path(media_dir, asset["rel_path"])
+
+
+def serialize_graph(graph: dict, placed_photos_by_id: dict, transcript: dict | None, notes: dict | None) -> dict:
+    photo = placed_photos_by_id.get(graph.get("photo_id")) if graph.get("photo_id") else None
+    if graph.get("timestamp_sec") is not None:
+        at, placement = float(graph["timestamp_sec"]), "manual"
+    elif photo is not None and photo["timestampSec"] is not None:
+        at, placement = float(photo["timestampSec"]), "photo"
+    else:
+        at, placement = None, "unplaced"
+    near = photos_mod.place_at(at, transcript, notes)
+    return {
+        "id": graph["id"],
+        "title": graph["title"],
+        "xLabel": graph.get("x_label") or "",
+        "yLabel": graph.get("y_label") or "",
+        "points": loads(graph["points_json"]) or [],
+        "note": graph.get("note") or "",
+        "summary": graph["summary"],
+        "photoId": graph.get("photo_id"),
+        "photoCaption": (photo or {}).get("caption"),
+        "timestampSec": at,
+        "placement": placement,
+        "matchedSegmentId": near["matchedSegmentId"],
+        "relatedNoteId": near["relatedNoteId"],
+        "relatedNoteHeading": near["relatedNoteHeading"],
+        "soundAssetId": graph["asset_id"],
+        "soundUrl": f"/v1/media/{graph['asset_id']}",
+        "soundDurationSec": graph["sound_duration_sec"],
+        "createdBy": graph["created_by"],
+        "createdAt": graph["created_at"],
+    }
+
+
+def placed_graphs(db: Database, lecture: dict, photos_out: list[dict]) -> list[dict]:
+    transcript = loads(lecture.get("transcript_json"))
+    notes = loads(lecture.get("notes_json"))
+    by_photo = {p["id"]: p for p in photos_out}
+    out = [serialize_graph(g, by_photo, transcript, notes) for g in graphs_for(db, lecture["id"])]
+    out.sort(key=lambda g: (g["timestampSec"] is None, g["timestampSec"] or 0.0))
+    return out
 
 
 def job_by_id(db: Database, job_id: str) -> dict | None:
@@ -633,6 +729,7 @@ def delete_lecture(db: Database, media_dir, lecture_id: str) -> None:
     db.execute("DELETE FROM flags WHERE lecture_id = ?", (lecture_id,))
     db.execute("DELETE FROM assets WHERE lecture_id = ?", (lecture_id,))
     db.execute("DELETE FROM recordings WHERE lecture_id = ?", (lecture_id,))
+    db.execute("DELETE FROM graphs WHERE lecture_id = ?", (lecture_id,))
     db.execute("DELETE FROM photos WHERE lecture_id = ?", (lecture_id,))
     db.execute("DELETE FROM jobs WHERE lecture_id = ?", (lecture_id,))
     db.execute("DELETE FROM lectures WHERE id = ?", (lecture_id,))
@@ -760,6 +857,7 @@ def serialize_lecture(
 ) -> dict:
     recs = recordings_for(db, lecture["id"])
     photos = photos_for(db, lecture["id"])
+    photos_out = placed_photos(lecture, recs, photos)
     job = None
     if lecture.get("current_job_id"):
         job = job_by_id(db, lecture["current_job_id"])
@@ -802,7 +900,8 @@ def serialize_lecture(
         "cleanup": loads(lecture.get("cleanup_json")),
         "transcript": loads(lecture.get("transcript_json")),
         "notes": loads(lecture.get("notes_json")),
-        "photos": placed_photos(lecture, recs, photos),
+        "photos": photos_out,
+        "graphs": placed_graphs(db, lecture, photos_out),
         "questions": loads(lecture.get("questions_json")) or [],
         "export": export,
     }

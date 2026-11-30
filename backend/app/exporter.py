@@ -104,6 +104,11 @@ def build_offline_lecture(
         name = f"photos/{photo['id']}{ext}"
         photo["imageUrl"] = name
         photo_names[photo["id"]] = (name, src["asset_id"])
+    graph_names = {}
+    for graph in packed.get("graphs") or []:
+        name = f"graphs/{graph['id']}.wav"
+        graph["soundUrl"] = name
+        graph_names[graph["id"]] = (name, graph["soundAssetId"])
     packed["export"] = {"available": False, "sizeBytes": None, "downloadPath": None}
     # Nothing about the person who downloaded the pack, or about drafts, goes into it.
     packed["viewer"] = None
@@ -123,6 +128,7 @@ def build_offline_lecture(
         "cleaned_name": cleaned_name,
         "cleaned_asset_id": cleanup.get("cleanedAudioAssetId"),
         "photo_names": photo_names,
+        "graph_names": graph_names,
     }
 
 
@@ -171,6 +177,10 @@ def build_zip(
             asset = store.asset_by_id(db, asset_id)
             path = storage.resolve(media_dir, asset["rel_path"])
             zf.write(path, arcname=_safe_arcname(name))
+        for _graph_id, (name, asset_id) in built["graph_names"].items():
+            asset = store.asset_by_id(db, asset_id)
+            if asset:
+                zf.write(storage.resolve(media_dir, asset["rel_path"]), arcname=_safe_arcname(name))
         # Refuse any external/absolute names that slipped in.
         for info in zf.infolist():
             _safe_arcname(info.filename)

@@ -222,3 +222,14 @@ def place_photo(
     result["relatedNoteId"] = note["id"] if note else None
     result["relatedNoteHeading"] = note["heading"] if note else None
     return result
+
+
+def place_at(at: float | None, transcript: dict | None, notes: dict | None) -> dict:
+    """The transcript segment and note nearest a moment, for anything that sits on the timeline."""
+    seg = _nearest_segment(transcript, at) if at is not None else None
+    note = _related_note(notes, transcript, at) if at is not None else None
+    return {
+        "matchedSegmentId": seg["id"] if seg else None,
+        "relatedNoteId": note["id"] if note else None,
+        "relatedNoteHeading": note["heading"] if note else None,
+    }

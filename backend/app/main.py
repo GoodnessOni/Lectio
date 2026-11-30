@@ -18,6 +18,7 @@ from fastapi.responses import JSONResponse, Response
 from starlette.concurrency import run_in_threadpool
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
+from . import graphsense
 from . import photos as photos_mod
 from . import audio, exporter, review, storage, store
 from .audio import DecodeError
@@ -901,6 +902,167 @@ def create_app(
         _require_photo(request, photo_id, "remove it")
         with db.immediate():
             store.delete_photo(db, settings.media_dir, photo_id)
+        return Response(status_code=204)
+
+    # ---- GraphSense: graphs from typed numbers, with a sound and a description ----
+
+    def _graph_view(lecture_id: str, graph_id: str) -> dict:
+        lecture = store.lecture_by_id(db, lecture_id)
+        recs = store.recordings_for(db, lecture_id)
+        photos_out = store.placed_photos(lecture, recs, store.photos_for(db, lecture_id))
+        return next(g for g in store.placed_graphs(db, lecture, photos_out) if g["id"] == graph_id)
+
+    def _require_graph(request: Request, graph_id: str, action: str) -> tuple[dict, dict]:
+        """The person who added a graph, an editor or the owner may change or remove it."""
+        actor = _actor(request)
+        graph = store.graph_by_id(db, graph_id)
+        lecture = store.lecture_by_id(db, graph["lecture_id"]) if graph else None
+        if graph is None or lecture is None or lecture["class_id"] != actor["class"]["id"]:
+            raise AppError(404, "not_found", "Graph not found.")
+        is_editor = store.ROLE_RANK[actor["role"]] >= store.ROLE_RANK["editor"]
+        who = actor["name"] or "Class member"
+        if not is_editor and (graph.get("created_by") or "Class member") != who:
+            raise AppError(
+                403, "forbidden", f"Only the person who added a graph, or an editor, can {action}.",
+                details={"requiredRole": "editor", "yourRole": actor["role"]},
+            )
+        return graph, lecture
+
+    def _graph_moment(body: dict) -> float | None:
+        value = body.get("timestampSec")
+        if value is None:
+            return None
+        if isinstance(value, bool) or not isinstance(value, (int, float)) or value != value or abs(value) == float("inf"):
+            raise AppError(400, "invalid_request", "timestampSec must be a number or null.")
+        if value < 0:
+            raise AppError(400, "invalid_request", "timestampSec cannot be negative.")
+        return float(value)
+
+    def _graph_photo(lecture_id: str, value: Any) -> str | None:
+        if value is None or value == "":
+            return None
+        if not isinstance(value, str):
+            raise AppError(400, "invalid_request", "photoId must be a string or null.")
+        photo = store.photo_by_id(db, value)
+        if photo is None or photo["lecture_id"] != lecture_id:
+            raise AppError(400, "invalid_photo", "That photo is not part of this lecture.")
+        return value
+
+    @app.post("/v1/lectures/{lecture_id}/graphs", status_code=201)
+    async def create_graph(request: Request, lecture_id: str):
+        cls, _lecture = _require_lecture(request, lecture_id)
+        body = await _optional_json(request)
+        title = _clean_text(body.get("title"), "title", max_len=120)
+        x_label = _clean_text(body.get("xLabel"), "xLabel", max_len=60, required=False)
+        y_label = _clean_text(body.get("yLabel"), "yLabel", max_len=60, required=False)
+        note = _clean_text(body.get("note"), "note", max_len=500, required=False)
+        try:
+            points = graphsense.clean_points(body.get("points"))
+        except graphsense.GraphError as exc:
+            raise AppError(400, "invalid_graph", str(exc)) from exc
+        moment = _graph_moment(body)
+        photo_id = _graph_photo(lecture_id, body.get("photoId"))
+        summary = graphsense.describe(title, x_label, y_label, points)
+        data, seconds = await run_in_threadpool(graphsense.render_wav, points)
+        asset_id = new_id("ast")
+        rel = storage.asset_rel_path(cls["id"], asset_id, "audio/wav")
+        storage.write_bytes(settings.media_dir, rel, data)
+        try:
+            with db.immediate():
+                lecture = store.lecture_by_id(db, lecture_id)
+                if lecture is None or lecture["class_id"] != cls["id"]:
+                    raise AppError(404, "not_found", "Lecture not found.")
+                if len(store.graphs_for(db, lecture_id)) >= store.MAX_GRAPHS_PER_LECTURE:
+                    raise AppError(
+                        400, "graph_limit",
+                        f"A lecture can have at most {store.MAX_GRAPHS_PER_LECTURE} graphs. Remove one first.",
+                    )
+                if photo_id and store.photo_by_id(db, photo_id) is None:
+                    raise AppError(400, "invalid_photo", "That photo is not part of this lecture.")
+                store.add_asset(db, asset_id, cls["id"], lecture_id, "graph_sound", "audio/wav", rel, len(data))
+                graph = store.add_graph(
+                    db, lecture_id, title=title, x_label=x_label or None, y_label=y_label or None,
+                    points=points, note=note or None, timestamp_sec=moment, photo_id=photo_id,
+                    summary=summary, asset_id=asset_id, sound_duration_sec=seconds,
+                    created_by=_actor(request)["name"] or "Class member",
+                )
+        except BaseException:
+            storage.delete_path(settings.media_dir, rel)
+            raise
+        return {"graph": _graph_view(lecture_id, graph["id"])}
+
+    @app.patch("/v1/graphs/{graph_id}")
+    async def update_graph(request: Request, graph_id: str):
+        graph, lecture = _require_graph(request, graph_id, "change it")
+        cls = _actor(request)["class"]
+        body = await _optional_json(request)
+        known = {"title", "xLabel", "yLabel", "points", "note", "timestampSec", "photoId"}
+        if not (set(body) & known):
+            raise AppError(400, "invalid_request", "Send at least one field to change.")
+        fields: dict = {}
+        if "title" in body:
+            fields["title"] = _clean_text(body.get("title"), "title", max_len=120)
+        if "xLabel" in body:
+            fields["x_label"] = _clean_text(body.get("xLabel"), "xLabel", max_len=60, required=False) or None
+        if "yLabel" in body:
+            fields["y_label"] = _clean_text(body.get("yLabel"), "yLabel", max_len=60, required=False) or None
+        if "note" in body:
+            fields["note"] = _clean_text(body.get("note"), "note", max_len=500, required=False) or None
+        if "timestampSec" in body:
+            fields["timestamp_sec"] = _graph_moment(body)
+        if "photoId" in body:
+            fields["photo_id"] = _graph_photo(lecture["id"], body.get("photoId"))
+        from .db import dumps, loads
+
+        points = loads(graph["points_json"])
+        points_changed = False
+        if "points" in body:
+            try:
+                points = graphsense.clean_points(body.get("points"))
+            except graphsense.GraphError as exc:
+                raise AppError(400, "invalid_graph", str(exc)) from exc
+            fields["points_json"] = dumps(points)
+            points_changed = True
+        text_changed = points_changed or {"title", "x_label", "y_label"} & set(fields)
+        if text_changed:
+            fields["summary"] = graphsense.describe(
+                fields.get("title", graph["title"]),
+                fields.get("x_label", graph.get("x_label")) or "",
+                fields.get("y_label", graph.get("y_label")) or "",
+                points,
+            )
+        new_rel = None
+        old_asset = None
+        if points_changed:
+            data, seconds = await run_in_threadpool(graphsense.render_wav, points)
+            new_asset_id = new_id("ast")
+            new_rel = storage.asset_rel_path(cls["id"], new_asset_id, "audio/wav")
+            storage.write_bytes(settings.media_dir, new_rel, data)
+            fields["asset_id"] = new_asset_id
+            fields["sound_duration_sec"] = seconds
+        try:
+            with db.immediate():
+                if store.graph_by_id(db, graph_id) is None:
+                    raise AppError(404, "not_found", "Graph not found.")
+                if new_rel:
+                    old_asset = store.asset_by_id(db, graph["asset_id"])
+                    store.add_asset(db, fields["asset_id"], cls["id"], lecture["id"], "graph_sound", "audio/wav", new_rel, len(data))
+                store.update_graph(db, graph_id, fields)
+                if new_rel:
+                    db.execute("DELETE FROM assets WHERE id = ?", (graph["asset_id"],))
+        except BaseException:
+            if new_rel:
+                storage.delete_path(settings.media_dir, new_rel)
+            raise
+        if old_asset:
+            storage.delete_path(settings.media_dir, old_asset["rel_path"])
+        return {"graph": _graph_view(lecture["id"], graph_id)}
+
+    @app.delete("/v1/graphs/{graph_id}", status_code=204)
+    def delete_graph(request: Request, graph_id: str):
+        _require_graph(request, graph_id, "remove it")
+        with db.immediate():
+            store.delete_graph(db, settings.media_dir, graph_id)
         return Response(status_code=204)
 
     def _review_flag(body: dict) -> bool:
