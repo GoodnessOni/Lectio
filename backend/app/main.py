@@ -28,6 +28,7 @@ from .errors import (
     AppError,
     app_error_handler,
     http_exception_handler,
+    storage_error_handler,
     unhandled_error_handler,
 )
 from .ids import new_id
@@ -353,13 +354,20 @@ def create_app(
     settings: Settings | None = None,
     provider=None,
     worker_mode: str = "thread",
+    media_store=None,
 ) -> FastAPI:
     settings = settings or load_settings()
     settings.data_dir.mkdir(parents=True, exist_ok=True)
-    settings.media_dir.mkdir(parents=True, exist_ok=True)
+    tmp_dir = settings.data_dir / "tmp"
+    shutil.rmtree(tmp_dir, ignore_errors=True)  # leftovers from an interrupted request
+    media = media_store if media_store is not None else storage.build_media_store(settings)
+    try:
+        media.ensure_ready()
+    except storage.StorageError as exc:
+        log.error("media store is not ready: %s", exc)
     db = open_database(settings)
     ai = provider if provider is not None else provider_from_settings(settings)
-    pipeline = Pipeline(db, settings.media_dir, ai)
+    pipeline = Pipeline(db, media, ai)
     runner = JobRunner(pipeline, mode=worker_mode)
 
     @asynccontextmanager
@@ -372,6 +380,7 @@ def create_app(
     app = FastAPI(title="Lectio", version="0.1.0", lifespan=lifespan)
     app.state.settings = settings
     app.state.db = db
+    app.state.media = media
     app.state.provider = ai
     app.state.runner = runner
     app.state.pipeline = pipeline
@@ -389,10 +398,9 @@ def create_app(
     uploads = UploadStore(settings.data_dir / "uploads", settings.upload_session_ttl_sec)
     uploads.purge_expired()
     app.state.uploads = uploads
-    tmp_dir = settings.data_dir / "tmp"
-    shutil.rmtree(tmp_dir, ignore_errors=True)  # leftovers from an interrupted request
     upload_locks: dict[str, asyncio.Lock] = {}
     app.add_exception_handler(AppError, app_error_handler)
+    app.add_exception_handler(storage.StorageError, storage_error_handler)
     app.add_exception_handler(StarletteHTTPException, http_exception_handler)
     app.add_exception_handler(Exception, unhandled_error_handler)
 
@@ -509,7 +517,7 @@ def create_app(
         _require_class(request, class_id)
         _require_role(request, "owner", "delete the class")
         with db.immediate():
-            store.delete_class(db, settings.media_dir, class_id)
+            store.delete_class(db, media, class_id)
         return Response(status_code=204)
 
     @app.get("/v1/classes/{class_id}/members")
@@ -578,7 +586,7 @@ def create_app(
         _require_lecture(request, lecture_id)
         _require_role(request, "editor", "delete a lesson")
         with db.immediate():
-            store.delete_lecture(db, settings.media_dir, lecture_id)
+            store.delete_lecture(db, media, lecture_id)
         return Response(status_code=204)
 
     def _register_recording(
@@ -590,7 +598,8 @@ def create_app(
         Blocking (ffprobe and ffmpeg run here), so callers use run_in_threadpool.
         The temp file is always consumed: moved into media on success, deleted on any failure.
         """
-        path: Path | None = None
+        rel: str | None = None
+        stored = False
         try:
             try:
                 mime = sniff_audio(head)
@@ -598,13 +607,10 @@ def create_app(
                 raise AppError(400, "unsupported_type", exc.message) from exc
             asset_id = new_id("ast")
             rel = storage.asset_rel_path(cls["id"], asset_id, mime)
-            path = storage.resolve(settings.media_dir, rel)
-            path.parent.mkdir(parents=True, exist_ok=True)
-            shutil.move(str(tmp), str(path))
             try:
-                duration = audio.probe_duration_sec(path)
+                duration = audio.probe_duration_sec(tmp)
                 # Confirm ffmpeg can actually decode samples, not just read a header.
-                audio.verify_decodable(path, duration)
+                audio.verify_decodable(tmp, duration)
             except DecodeError as exc:
                 raise AppError(400, "unsupported_type", exc.message) from exc
             if (
@@ -616,6 +622,8 @@ def create_app(
                     "duration_too_long",
                     f"Each recording can be at most {settings.max_duration_sec // 60} minutes.",
                 )
+            media.put_file(rel, tmp, mime)
+            stored = True
             # Re-check limit inside the write lock so two concurrent uploads cannot sneak past it.
             with db.immediate():
                 lecture = store.lecture_by_id(db, lecture_id)
@@ -633,8 +641,8 @@ def create_app(
             return rec
         except BaseException:
             tmp.unlink(missing_ok=True)
-            if path is not None:
-                path.unlink(missing_ok=True)
+            if stored and rel is not None:
+                media.delete(rel)
             raise
 
     def _recording_limit_message() -> str:
@@ -848,22 +856,21 @@ def create_app(
                 raise AppError(400, "unsupported_type", exc.message) from exc
             asset_id = new_id("ast")
             rel = storage.asset_rel_path(cls["id"], asset_id, mime)
-            dest = storage.resolve(settings.media_dir, rel)
-            dest.parent.mkdir(parents=True, exist_ok=True)
-            shutil.move(str(tmp), str(dest))
+            # Read the camera time from the temporary file, then hand the file to the media store.
+            exif = photos_mod.read_exif_time(tmp) if mime == "image/jpeg" else None
+            await run_in_threadpool(media.put_file, rel, tmp, mime)
         except BaseException:
             tmp.unlink(missing_ok=True)
             raise
-        exif = photos_mod.read_exif_time(dest) if mime == "image/jpeg" else None
         taken, source = photos_mod.capture_time(exif, client_taken, tz_minutes)
         original_name = _safe_filename(file.filename, "photo")
         with db.immediate():
             lecture = store.lecture_by_id(db, lecture_id)
             if lecture is None or lecture["class_id"] != cls["id"]:
-                storage.delete_path(settings.media_dir, rel)
+                media.delete(rel)
                 raise AppError(404, "not_found", "Lecture not found.")
             if _lecture_processing(db, lecture):
-                storage.delete_path(settings.media_dir, rel)
+                media.delete(rel)
                 raise AppError(409, "lecture_processing", "This lecture is already being processed.")
             store.add_asset(db, asset_id, cls["id"], lecture_id, "photo", mime, rel, size)
             photo = store.add_photo(
@@ -901,7 +908,7 @@ def create_app(
     def delete_photo(request: Request, photo_id: str):
         _require_photo(request, photo_id, "remove it")
         with db.immediate():
-            store.delete_photo(db, settings.media_dir, photo_id)
+            store.delete_photo(db, media, photo_id)
         return Response(status_code=204)
 
     # ---- GraphSense: graphs from typed numbers, with a sound and a description ----
@@ -966,7 +973,7 @@ def create_app(
         data, seconds = await run_in_threadpool(graphsense.render_wav, points)
         asset_id = new_id("ast")
         rel = storage.asset_rel_path(cls["id"], asset_id, "audio/wav")
-        storage.write_bytes(settings.media_dir, rel, data)
+        await run_in_threadpool(media.put_bytes, rel, data, "audio/wav")
         try:
             with db.immediate():
                 lecture = store.lecture_by_id(db, lecture_id)
@@ -987,7 +994,7 @@ def create_app(
                     created_by=_actor(request)["name"] or "Class member",
                 )
         except BaseException:
-            storage.delete_path(settings.media_dir, rel)
+            await run_in_threadpool(media.delete, rel)
             raise
         return {"graph": _graph_view(lecture_id, graph["id"])}
 
@@ -1037,7 +1044,7 @@ def create_app(
             data, seconds = await run_in_threadpool(graphsense.render_wav, points)
             new_asset_id = new_id("ast")
             new_rel = storage.asset_rel_path(cls["id"], new_asset_id, "audio/wav")
-            storage.write_bytes(settings.media_dir, new_rel, data)
+            await run_in_threadpool(media.put_bytes, new_rel, data, "audio/wav")
             fields["asset_id"] = new_asset_id
             fields["sound_duration_sec"] = seconds
         try:
@@ -1052,17 +1059,17 @@ def create_app(
                     db.execute("DELETE FROM assets WHERE id = ?", (graph["asset_id"],))
         except BaseException:
             if new_rel:
-                storage.delete_path(settings.media_dir, new_rel)
+                await run_in_threadpool(media.delete, new_rel)
             raise
         if old_asset:
-            storage.delete_path(settings.media_dir, old_asset["rel_path"])
+            await run_in_threadpool(media.delete, old_asset["rel_path"])
         return {"graph": _graph_view(lecture["id"], graph_id)}
 
     @app.delete("/v1/graphs/{graph_id}", status_code=204)
     def delete_graph(request: Request, graph_id: str):
         _require_graph(request, graph_id, "remove it")
         with db.immediate():
-            store.delete_graph(db, settings.media_dir, graph_id)
+            store.delete_graph(db, media, graph_id)
         return Response(status_code=204)
 
     def _review_flag(body: dict) -> bool:
@@ -1340,7 +1347,7 @@ def create_app(
             db,
             lecture,
             cls["course_code"],
-            settings.media_dir,
+            media,
             settings.offline_reader_dir,
             public_url=settings.public_url or str(request.base_url).rstrip("/"),
         )
@@ -1360,12 +1367,10 @@ def create_app(
         if asset is None or asset["class_id"] != cls["id"]:
             raise AppError(404, "not_found", "Asset not found.")
         try:
-            path = storage.resolve(settings.media_dir, asset["rel_path"])
-        except ValueError as exc:
+            data = media.get_bytes(asset["rel_path"])
+        except (ValueError, FileNotFoundError) as exc:
             raise AppError(404, "not_found", "Asset not found.") from exc
-        if not path.is_file():
-            raise AppError(404, "not_found", "Asset not found.")
-        return Response(content=path.read_bytes(), media_type=asset["mime_type"])
+        return Response(content=data, media_type=asset["mime_type"])
 
     return app
 

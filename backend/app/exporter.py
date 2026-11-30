@@ -7,7 +7,7 @@ import zipfile
 from io import BytesIO
 from pathlib import Path
 
-from . import storage, store
+from . import store
 from .db import Database
 from .errors import AppError
 from .ids import utc_now
@@ -73,7 +73,7 @@ def build_offline_lecture(
     db: Database,
     lecture: dict,
     course_code: str,
-    media_dir: Path,
+    media,
     public_url: str | None = None,
 ) -> dict:
     """Lecture object with relative media paths for the offline pack."""
@@ -132,11 +132,20 @@ def build_offline_lecture(
     }
 
 
+def _add_media(zf, media, rel_path: str, arcname: str) -> None:
+    """Put one stored file into the zip. A remote file is fetched to a temporary path first."""
+    try:
+        with media.local_copy(rel_path) as path:
+            zf.write(path, arcname=_safe_arcname(arcname))
+    except FileNotFoundError as exc:
+        raise AppError(500, "export_error", "A file for this lecture is missing from storage.") from exc
+
+
 def build_zip(
     db: Database,
     lecture: dict,
     course_code: str,
-    media_dir: Path,
+    media,
     reader_dir: Path,
     public_url: str | None = None,
 ) -> bytes:
@@ -148,7 +157,7 @@ def build_zip(
             "offline_reader_not_configured",
             "The offline study pack is not ready yet. The offline reader files have not been added.",
         )
-    built = build_offline_lecture(db, lecture, course_code, media_dir, public_url)
+    built = build_offline_lecture(db, lecture, course_code, media, public_url)
     escaped = escape_manifest_json(built["lecture"])
     html = (reader_dir / "index.html").read_text(encoding="utf-8")
     html = inject_manifest(html, escaped)
@@ -166,21 +175,18 @@ def build_zip(
         )
         if built["original_name"] and built["original_asset_id"]:
             asset = store.asset_by_id(db, built["original_asset_id"])
-            path = storage.resolve(media_dir, asset["rel_path"])
-            zf.write(path, arcname=_safe_arcname(built["original_name"]))
+            _add_media(zf, media, asset["rel_path"], built["original_name"])
         if built["cleaned_name"] and built["cleaned_asset_id"]:
             asset = store.asset_by_id(db, built["cleaned_asset_id"])
             if asset:
-                path = storage.resolve(media_dir, asset["rel_path"])
-                zf.write(path, arcname=_safe_arcname(built["cleaned_name"]))
+                _add_media(zf, media, asset["rel_path"], built["cleaned_name"])
         for _photo_id, (name, asset_id) in built["photo_names"].items():
             asset = store.asset_by_id(db, asset_id)
-            path = storage.resolve(media_dir, asset["rel_path"])
-            zf.write(path, arcname=_safe_arcname(name))
+            _add_media(zf, media, asset["rel_path"], name)
         for _graph_id, (name, asset_id) in built["graph_names"].items():
             asset = store.asset_by_id(db, asset_id)
             if asset:
-                zf.write(storage.resolve(media_dir, asset["rel_path"]), arcname=_safe_arcname(name))
+                _add_media(zf, media, asset["rel_path"], name)
         # Refuse any external/absolute names that slipped in.
         for info in zf.infolist():
             _safe_arcname(info.filename)

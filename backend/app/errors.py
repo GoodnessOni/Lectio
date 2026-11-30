@@ -67,3 +67,17 @@ async def unhandled_error_handler(_request: Request, _exc: Exception) -> JSONRes
             }
         },
     )
+
+
+async def storage_error_handler(_request: Request, _exc: Exception) -> JSONResponse:
+    """The media store (for example Supabase Storage) is down or refused. Nothing in the message is a secret."""
+    return JSONResponse(
+        status_code=503,
+        content={
+            "error": {
+                "code": "storage_unavailable",
+                "message": "Lectio could not reach its file storage. Try again in a moment.",
+                "retryable": True,
+            }
+        },
+    )

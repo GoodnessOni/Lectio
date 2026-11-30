@@ -5,7 +5,6 @@ from __future__ import annotations
 from typing import Any
 
 from . import photos as photos_mod
-from . import storage
 from .db import Database, dumps, loads
 from .review import review_summary
 from .ids import new_id, new_invite_token, new_member_token, utc_now
@@ -339,7 +338,7 @@ def update_photo(db: Database, photo_id: str, *, timestamp_sec: float | None, se
     return photo_by_id(db, photo_id)  # type: ignore[return-value]
 
 
-def delete_photo(db: Database, media_dir, photo_id: str) -> None:
+def delete_photo(db: Database, media, photo_id: str) -> None:
     photo = photo_by_id(db, photo_id)
     if photo is None:
         return
@@ -350,7 +349,7 @@ def delete_photo(db: Database, media_dir, photo_id: str) -> None:
     db.execute("DELETE FROM assets WHERE id = ?", (photo["asset_id"],))
     touch_lecture(db, photo["lecture_id"])
     if asset:
-        storage.delete_path(media_dir, asset["rel_path"])
+        media.delete(asset["rel_path"])
 
 
 MAX_GRAPHS_PER_LECTURE = 30
@@ -394,7 +393,7 @@ def update_graph(db: Database, graph_id: str, fields: dict) -> dict:
     return graph  # type: ignore[return-value]
 
 
-def delete_graph(db: Database, media_dir, graph_id: str) -> None:
+def delete_graph(db: Database, media, graph_id: str) -> None:
     graph = graph_by_id(db, graph_id)
     if graph is None:
         return
@@ -403,7 +402,7 @@ def delete_graph(db: Database, media_dir, graph_id: str) -> None:
     db.execute("DELETE FROM assets WHERE id = ?", (graph["asset_id"],))
     touch_lecture(db, graph["lecture_id"])
     if asset:
-        storage.delete_path(media_dir, asset["rel_path"])
+        media.delete(asset["rel_path"])
 
 
 def serialize_graph(graph: dict, placed_photos_by_id: dict, transcript: dict | None, notes: dict | None) -> dict:
@@ -724,7 +723,7 @@ def set_export_size(db: Database, lecture_id: str, size_bytes: int | None) -> No
     )
 
 
-def delete_lecture(db: Database, media_dir, lecture_id: str) -> None:
+def delete_lecture(db: Database, media, lecture_id: str) -> None:
     assets = db.execute("SELECT rel_path FROM assets WHERE lecture_id = ?", (lecture_id,)).fetchall()
     db.execute("DELETE FROM flags WHERE lecture_id = ?", (lecture_id,))
     db.execute("DELETE FROM assets WHERE lecture_id = ?", (lecture_id,))
@@ -734,17 +733,17 @@ def delete_lecture(db: Database, media_dir, lecture_id: str) -> None:
     db.execute("DELETE FROM jobs WHERE lecture_id = ?", (lecture_id,))
     db.execute("DELETE FROM lectures WHERE id = ?", (lecture_id,))
     for row in assets:
-        storage.delete_path(media_dir, row["rel_path"])
+        media.delete(row["rel_path"])
 
 
-def delete_class(db: Database, media_dir, class_id: str) -> None:
+def delete_class(db: Database, media, class_id: str) -> None:
     lectures = db.execute("SELECT id FROM lectures WHERE class_id = ?", (class_id,)).fetchall()
     for row in lectures:
-        delete_lecture(db, media_dir, row["id"])
+        delete_lecture(db, media, row["id"])
     db.execute("DELETE FROM members WHERE class_id = ?", (class_id,))
     db.execute("DELETE FROM subjects WHERE class_id = ?", (class_id,))
     db.execute("DELETE FROM classes WHERE id = ?", (class_id,))
-    storage.delete_class_dir(media_dir, class_id)
+    media.delete_class(class_id)
 
 
 def serialize_job(job: dict | None) -> dict | None:

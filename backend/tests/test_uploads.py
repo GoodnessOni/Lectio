@@ -107,16 +107,14 @@ def test_photo_upload_and_token_media(client, tmp_path):
     assert media.content[:8] == b"\x89PNG\r\n\x1a\n"
 
 
-def test_storage_uses_opaque_asset_ids(client, audio_dir, app):
+def test_storage_uses_opaque_asset_ids(client, audio_dir, app, stored_names):
     created, lecture = _setup(client)
     response = upload_recording(client, created["inviteToken"], lecture["id"], audio_dir["clean"])
     rec = response.json()["recording"]
     assert rec["fileName"] == "clean.wav"
     asset_id = rec["audioAssetId"]
-    media_dir = app.state.settings.media_dir
-    stored = list(media_dir.rglob("*"))
-    file_paths = [p for p in stored if p.is_file()]
-    assert file_paths
-    for path in file_paths:
-        assert "clean.wav" not in path.name
-        assert asset_id in path.name
+    names = stored_names(app)
+    assert names
+    for name in names:
+        assert "clean.wav" not in name
+        assert asset_id in name

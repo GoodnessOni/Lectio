@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import logging
 import queue
 import threading
@@ -17,9 +18,9 @@ log = logging.getLogger("lectio.pipeline")
 
 
 class Pipeline:
-    def __init__(self, db: Database, media_dir: Path, provider, export_available_fn=None):
+    def __init__(self, db: Database, media, provider, export_available_fn=None):
         self.db = db
-        self.media_dir = media_dir
+        self.media = media
         self.provider = provider
         self.export_available_fn = export_available_fn
 
@@ -30,6 +31,8 @@ class Pipeline:
         lecture = store.lecture_by_id(self.db, job["lecture_id"])
         if lecture is None:
             return
+        # Files fetched from remote storage live only until this job ends.
+        stack = contextlib.ExitStack()
         try:
             store.update_job(self.db, job_id, status="running", stage="ranking")
             qualities, recs = self._rank(lecture["id"])
@@ -53,7 +56,7 @@ class Pipeline:
 
             rec = store.recording_by_id(self.db, chosen)
             asset = store.asset_by_id(self.db, rec["asset_id"])
-            src = storage.resolve(self.media_dir, asset["rel_path"])
+            src = stack.enter_context(self.media.local_copy(asset["rel_path"]))
 
             cleanup = self._cleanup(lecture, rec, src)
 
@@ -139,6 +142,8 @@ class Pipeline:
                     "retryable": True,
                 },
             )
+        finally:
+            stack.close()
 
     def _rank(self, lecture_id: str) -> tuple[dict, list[dict]]:
         recs = store.recordings_for(self.db, lecture_id)
@@ -147,8 +152,8 @@ class Pipeline:
         measured = []
         for rec in recs:
             asset = store.asset_by_id(self.db, rec["asset_id"])
-            path = storage.resolve(self.media_dir, asset["rel_path"])
-            intrinsic = audio.measure_file(path, rec["duration_sec"])
+            with self.media.local_copy(asset["rel_path"]) as path:
+                intrinsic = audio.measure_file(path, rec["duration_sec"])
             measured.append((rec["id"], intrinsic))
         qualities = audio.rank_set(measured)
         store.set_qualities(self.db, qualities)
@@ -158,8 +163,14 @@ class Pipeline:
         clean_id = new_id("ast")
         clean_mime = "audio/mp4" if rec["duration_sec"] > audio.CLEAN_WAV_MAX_SEC else "audio/wav"
         dest_rel = storage.asset_rel_path(lecture["class_id"], clean_id, clean_mime)
-        dest = storage.resolve(self.media_dir, dest_rel)
-        applied = audio.basic_cleanup(src, dest, rec["duration_sec"])
+        # Written to a scratch file first, then handed to the media store (moved when local).
+        dest = self.media.scratch_file(Path(dest_rel).suffix)
+        try:
+            applied = audio.basic_cleanup(src, dest, rec["duration_sec"])
+            if applied:
+                cleaned_size = self.media.put_file(dest_rel, dest, clean_mime)
+        finally:
+            dest.unlink(missing_ok=True)
         original = {
             "applied": False,
             "method": "basic_noise_reduction",
@@ -178,7 +189,7 @@ class Pipeline:
             "cleaned",
             clean_mime,
             dest_rel,
-            dest.stat().st_size,
+            cleaned_size,
         )
         return {
             "applied": True,

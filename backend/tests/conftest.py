@@ -59,7 +59,36 @@ def pg_url(_pg_base_url):
 
 
 @pytest.fixture
-def tmp_settings(tmp_path, monkeypatch, pg_url):
+def fake_supabase(monkeypatch):
+    """An in-memory Supabase Storage. Any store built while this fixture is active talks to it."""
+    from app import storage
+    from tests.fake_supabase import FakeSupabaseStorage
+
+    fake = FakeSupabaseStorage()
+    monkeypatch.setattr(storage, "TEST_TRANSPORT", fake.transport)
+    return fake
+
+
+def use_supabase_env(monkeypatch, fake) -> None:
+    monkeypatch.setenv("SUPABASE_URL", "https://example-project.supabase.co")
+    monkeypatch.setenv("SUPABASE_SERVICE_KEY", fake.key)
+    monkeypatch.setenv("SUPABASE_BUCKET", "lectio-media")
+
+
+@pytest.fixture
+def stored_names(request):
+    """Names of every stored media file, whichever store the app is using."""
+    def read(app) -> list[str]:
+        media = app.state.media
+        if media.kind == "local":
+            return sorted(p.name for p in media.root.rglob("*") if p.is_file())
+        return [name.split("/")[-1] for name in request.getfixturevalue("fake_supabase").names()]
+
+    return read
+
+
+@pytest.fixture
+def tmp_settings(tmp_path, monkeypatch, pg_url, request):
     data_dir = tmp_path / "data"
     reader_dir = tmp_path / "offline-reader"
     # Do not inherit a real key if one is later present in the environment.
@@ -71,8 +100,12 @@ def tmp_settings(tmp_path, monkeypatch, pg_url):
     # the strict_client fixture, which keeps the production default (member).
     monkeypatch.setenv("LECTIO_LEGACY_INVITE_ROLE", "owner")
     monkeypatch.delenv("DATABASE_URL", raising=False)
+    for name in ("SUPABASE_URL", "SUPABASE_SERVICE_KEY", "SUPABASE_SERVICE_ROLE_KEY", "SUPABASE_BUCKET"):
+        monkeypatch.delenv(name, raising=False)
     if pg_url:
+        # Hosted mode: PostgreSQL for data and (fake) Supabase Storage for media.
         monkeypatch.setenv("DATABASE_URL", pg_url)
+        use_supabase_env(monkeypatch, request.getfixturevalue("fake_supabase"))
     settings = load_settings(data_dir=data_dir)
     # Frozen dataclass: load_settings already used env for reader dir.
     return settings
