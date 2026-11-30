@@ -1,5 +1,15 @@
 # Lectio backend changelog
 
+## 2026-11-30 (Africa/Lagos) - GraphSense in packs
+
+- Members add a graph to a lesson from typed or pasted numbers (`POST /v1/lectures/{id}/graphs`). The service writes a plain description from the numbers and makes a stereo WAV of about nine seconds: pitch follows the value, the sound moves from the left ear to the right, a tick marks the start, two ticks the end, a high tick each zero crossing. No AI is used for either.
+- `PATCH` and `DELETE /v1/graphs/{id}` for the person who added it and for editors. A changed graph gets a new description and a new sound.
+- A graph follows its board photo unless it has its own moment. Removing a photo keeps its graphs. Graphs come back in lecture order, unplaced last. Limit: 30 per lecture and 200 points per graph.
+- The offline pack carries `graphs/<id>.wav`, and each graph's `soundUrl` is a relative path. The reader shows a Graphs section and a Play button at the moment in the transcript.
+- Not built yet: reading a graph from a photo, and chart types other than a line through points.
+- Schema version 7: `graphs` table. Existing lectures are unchanged.
+- New tests in `tests/test_graphsense.py` and `tests/test_graphs_api.py`.
+
 ## 2026-11-30 (Africa/Lagos) - replace or cancel the class invitation
 
 - `POST /v1/classes/{id}/invite/rotate` replaces the invitation and `DELETE /v1/classes/{id}/invite` cancels it. Editors and the owner only.

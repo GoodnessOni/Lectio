@@ -12,7 +12,7 @@ When several students record the same lecture, transcribing every copy costs tim
 
 You can run the Lectio API locally from `backend/`. It can create a class, accept an invite, store recordings and board photos, rank recordings, transcribe the chosen file once, generate notes and questions that cite real transcript segments, and package an offline export when the offline reader files are present.
 
-The student website source lives in `web/`. It is a static site: serve that folder and point it at the API. Editors and the owner invite classmates by link, WhatsApp message or QR code, and board photos are placed on the lesson timeline from when they were taken. A QR code library (MIT licence) is included under `web/src/vendor/`. Run the website's unit tests with `node --test web/tests/share.test.mjs`. This repository is not itself a hosted production service.
+The student website source lives in `web/`. It is a static site: serve that folder and point it at the API. Editors and the owner invite classmates by link, WhatsApp message or QR code. Board photos are placed on the lesson timeline from when they were taken, and a graph typed in from the board gets a written description and a sound that is saved in the offline study pack. A QR code library (MIT licence) is included under `web/src/vendor/`. Run the website's unit tests with `node --test web/tests/share.test.mjs`. This repository is not itself a hosted production service.
 
 ## Getting started
 
