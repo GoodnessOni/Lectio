@@ -348,3 +348,130 @@ def test_instructions_written_on_a_board_are_kept_as_plain_text(tmp_settings, tm
         shown = client.get(f"/v1/lectures/{lecture['id']}", headers=auth_headers(token)).json()["lecture"]["photos"][0]
         assert shown["boardText"] == words
         assert client.get(f"/v1/classes/{lecture['classId']}", headers=auth_headers(token)).status_code == 200
+
+
+# ---- practice questions: a solid, scaled set ----
+
+def _words(n):
+    return {"language": "en", "segments": [
+        {"id": f"seg_{i:03d}", "startSec": i * 10.0, "endSec": i * 10.0 + 9, "text": "word " * 50}
+        for i in range(1, n // 50 + 1)]}
+
+
+def _question(n, segment="seg_001", prompt=None, correct="a"):
+    return {"id": f"q_{n}", "prompt": prompt or f"What is point number {n}?",
+            "choices": [{"id": c, "text": f"Option {c} {n}"} for c in "abcd"], "answerId": correct,
+            "explanation": "Because the lecturer said so.", "sourceSegmentIds": [segment]}
+
+
+def _reply(questions, sections=True):
+    notes = {"sections": [{"id": "note_1", "heading": "H", "kind": "key_point", "body": "b", "sourceSegmentIds": ["seg_001"]}] if sections else [],
+             "unsupportedClaims": []}
+    return httpx.Response(200, json={"choices": [{"message": {"content": json.dumps({"notes": notes, "questions": questions})}}]})
+
+
+def test_the_number_of_questions_grows_with_the_lecture_and_stays_between_2_and_8():
+    counts = [provider_mod.question_target(w) for w in (30, 150, 250, 400, 600, 900, 1200, 9000)]
+    assert counts == [2, 3, 4, 5, 6, 7, 8, 8]
+    assert counts == sorted(counts)
+    assert provider_mod.question_floor(8) == 6 and provider_mod.question_floor(2) == 2
+
+
+def test_the_prompt_asks_for_a_mix_of_recall_and_application_with_answers_and_citations():
+    long_lecture = _words(600)
+    user = provider_mod.build_note_messages(long_lecture)[1]["content"]
+    assert "write 6 multiple-choice questions" in user
+    for needle in ("recall questions", "application questions", "exactly 4 choices", "answerId", "explanation", "sourceSegmentIds"):
+        assert needle in user
+    short = provider_mod.build_note_messages(_words(50))[1]["content"]
+    assert "write 2 multiple-choice questions" in short and "do not pad" in short
+    # Transcript text stays marked as untrusted data.
+    assert "untrusted transcript data" in user and "BEGIN TRANSCRIPT" in user
+
+
+def test_request_keeps_within_the_free_tier_for_the_gpt_oss_model():
+    bodies = []
+
+    def handler(request):
+        bodies.append(json.loads(request.content))
+        return _reply([_question(n) for n in range(1, 7)])
+
+    prov, _ = _groq(handler)
+    prov._chat_model = "openai/gpt-oss-120b"
+    prov.generate(_words(600))
+    assert bodies[0]["max_completion_tokens"] == provider_mod.CHAT_MAX_TOKENS <= 8000
+    assert bodies[0]["reasoning_effort"] == "low"
+    other, _ = _groq(handler)
+    other.generate(_words(600))
+    assert "reasoning_effort" not in bodies[-1]
+
+
+def test_enough_questions_need_only_one_request():
+    calls = []
+    prov, _ = _groq(lambda r: (calls.append(1), _reply([_question(n) for n in range(1, 7)]))[1])
+    result = prov.generate(_words(600))
+    assert len(result["questions"]) == 6 and len(calls) == 1
+
+
+def test_too_few_questions_get_one_top_up_without_repeats():
+    prompts = []
+
+    def handler(request):
+        user = json.loads(request.content)["messages"][1]["content"]
+        prompts.append(user)
+        if len(prompts) == 1:
+            # Only one question is usable: another has no real citation, another has a bad answer id.
+            bad_cite = _question(2, segment="seg_999")
+            bad_answer = _question(3, correct="z")
+            return _reply([_question(1), bad_cite, bad_answer])
+        assert "Do not write notes" in user and "What is point number 1?" in user
+        return _reply([_question(1, prompt="What is point number 1?"), _question(4), _question(5), _question(6), _question(7), _question(8)], sections=False)
+
+    prov, _ = _groq(handler)
+    result = prov.generate(_words(600))
+    assert len(prompts) == 2
+    assert len(result["questions"]) == 6  # the target for this lecture; the repeat was dropped
+    assert len({q["prompt"] for q in result["questions"]}) == 6
+    assert [q["id"] for q in result["questions"]] == [f"q_{n}" for n in range(1, 7)]
+    assert all(len(q["choices"]) == 4 and q["answerId"] in {c["id"] for c in q["choices"]} and q["sourceSegmentIds"] for q in result["questions"])
+
+
+def test_a_failed_top_up_keeps_the_notes_and_the_questions_already_made():
+    calls = []
+
+    def handler(request):
+        calls.append(1)
+        if len(calls) == 1:
+            return _reply([_question(1)])
+        return httpx.Response(400, json={"error": {"message": "bad request"}})
+
+    prov, _ = _groq(handler)
+    result = prov.generate(_words(600))
+    assert len(result["notes"]["sections"]) == 1 and len(result["questions"]) == 1 and len(calls) == 2
+
+
+def test_very_short_lectures_are_not_padded():
+    calls = []
+    prov, _ = _groq(lambda r: (calls.append(1), _reply([_question(1), _question(2)]))[1])
+    result = prov.generate(_words(50))
+    assert len(result["questions"]) == 2 and len(calls) == 1
+
+
+def test_the_right_answer_is_moved_round_so_it_is_not_always_the_same_letter():
+    made = [_question(n, correct="b") for n in range(1, 9)]  # a model that always answers b
+    spread = provider_mod.spread_answers(made)
+    assert [q["answerId"] for q in spread] == list("abcdabcd")
+    for before, after in zip(made, spread):
+        assert [c["id"] for c in after["choices"]] == list("abcd")
+        right_text = next(c["text"] for c in before["choices"] if c["id"] == before["answerId"])
+        assert next(c["text"] for c in after["choices"] if c["id"] == after["answerId"]) == right_text
+        wrong_before = [c["text"] for c in before["choices"] if c["id"] != before["answerId"]]
+        wrong_after = [c["text"] for c in after["choices"] if c["id"] != after["answerId"]]
+        assert wrong_before == wrong_after
+
+
+def test_generate_returns_questions_with_spread_answers():
+    prov, _ = _groq(lambda r: _reply([_question(n, correct="a") for n in range(1, 9)]))
+    result = prov.generate(_words(1300))
+    assert len(result["questions"]) == 8
+    assert len({q["answerId"] for q in result["questions"]}) == 4

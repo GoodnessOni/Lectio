@@ -399,7 +399,9 @@ def test_short_transcript_uses_a_single_request():
     def handler(request):
         count.append(1)
         content = {"notes": {"sections": [{"id": "n", "heading": "H", "kind": "key_point", "body": "b",
-                                           "sourceSegmentIds": ["seg_001"]}], "unsupportedClaims": []}, "questions": []}
+                                           "sourceSegmentIds": ["seg_001"]}], "unsupportedClaims": []},
+                   "questions": [{"id": f"q_{n}", "prompt": f"Question {n}?", "choices": [{"id": "a", "text": "Yes"}, {"id": "b", "text": "No"}],
+                                  "answerId": "a", "explanation": "Because.", "sourceSegmentIds": ["seg_001"]} for n in (1, 2, 3)]}
         return httpx.Response(200, json={"choices": [{"message": {"content": json.dumps(content)}}]})
 
     prov, _ = _provider(handler)

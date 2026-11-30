@@ -1,5 +1,13 @@
 # Lectio backend changelog
 
+## 2026-11-30 (Africa/Lagos) - more practice questions
+
+- The notes request now asks for a solid set of practice questions scaled to the lecture: 2 for under 100 spoken words up to 8 for about 1000 words and more. Mix of recall and application questions, 4 choices each, an explanation and citations.
+- If fewer than the target minus 2 usable questions come back, one extra request asks for only the missing ones, without repeating existing ones. A failed top-up never fails the lesson.
+- The right answer is moved round a, b, c, d so it is not always the same letter.
+- Requests for `openai/gpt-oss` models use low reasoning effort and a token cap, to stay inside the free tier.
+- Tests in `tests/test_ai_providers.py`.
+
 ## 2026-11-30 (Africa/Lagos) - AI helpers on free tiers
 
 - `GEMINI_API_KEY` (or `GOOGLE_API_KEY`) turns on reading board photos with Google Gemini (`GEMINI_MODEL`, default `gemini-3.5-flash-lite`). New photos are read in the background; `POST /v1/photos/{photoId}/read` reads again. Photos show `boardStatus` (`pending`, `read`, `unreadable`, `failed` or null) and `boardText`. Schema version 11.
