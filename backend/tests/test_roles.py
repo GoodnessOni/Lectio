@@ -55,7 +55,8 @@ def test_create_class_returns_owner_token_and_first_subject(client):
         f"/v1/classes/{created['class']['id']}",
         headers=member_headers(created["member"]["memberToken"]),
     ).json()
-    assert seen["me"] == {"role": "owner", "displayName": "Goodness"}
+    assert (seen["me"]["role"], seen["me"]["displayName"]) == ("owner", "Goodness")
+    assert seen["me"]["linked"] is False
     assert [s["code"] for s in seen["subjects"]] == ["MEE 301"]
     assert seen["class"]["inviteToken"] == created["class"]["inviteToken"]
 
@@ -70,7 +71,7 @@ def test_join_gives_member_role_and_a_personal_token(client):
     me = client.get(
         f"/v1/classes/{created['class']['id']}", headers=member_headers(member["memberToken"])
     ).json()["me"]
-    assert me == {"role": "member", "displayName": "Ada"}
+    assert (me["role"], me["displayName"]) == ("member", "Ada")
 
 
 def test_a_name_in_use_cannot_be_taken_over_with_the_invitation(client):

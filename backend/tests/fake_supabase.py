@@ -45,12 +45,14 @@ class FakeSupabaseStorage:
         self.requests.append((request.method, path))
         if self.fail_with:
             return self._reply(self.fail_with, {"message": "forced failure"})
-        if request.headers.get("authorization") != f"Bearer {self.key}" or request.headers.get("apikey") != self.key:
-            return self._reply(401, {"message": "bad key"})
         if path == "/auth/v1/user":
+            if request.headers.get("apikey") != self.key:
+                return self._reply(401, {"message": "bad key"})
             self.auth_calls += 1
             user = self.users.get(request.headers.get("authorization", "")[len("Bearer "):])
             return self._reply(200, user) if user else self._reply(401, {"message": "invalid JWT"})
+        if request.headers.get("authorization") != f"Bearer {self.key}" or request.headers.get("apikey") != self.key:
+            return self._reply(401, {"message": "bad key"})
         assert path.startswith("/storage/v1/"), path
         rest = path[len("/storage/v1/"):]
         if rest == "bucket" and request.method == "POST":
