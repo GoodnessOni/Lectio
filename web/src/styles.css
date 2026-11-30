@@ -2047,3 +2047,17 @@ select.input { appearance: auto; }
 .coco-footer-links a, .legal-link { color: var(--gold-deep); font-weight: 700; text-underline-offset: 3px; }
 .coco-footer-links a { font-size: var(--fs-sm); min-height: var(--tap, 44px); display: inline-flex; align-items: center; }
 .legal-link { text-decoration: underline; }
+
+/* Words read from a board photo */
+.board-panel { margin: 10px 0 0; padding: 14px 16px; border: 1px solid var(--line-strong); border-radius: 10px; background: var(--white); max-width: 640px; display: grid; gap: 8px; }
+.board-title { margin: 0; font-size: var(--fs-sm); font-weight: 700; color: var(--ink-2); display: flex; align-items: center; gap: 8px; }
+.board-state, .board-note { margin: 0; color: var(--muted); font-size: var(--fs-xs); line-height: 1.6; }
+.board-words { white-space: pre-wrap; overflow-wrap: anywhere; font-size: var(--fs-sm); line-height: 1.65; color: var(--ink); background: var(--paper); border-radius: 8px; padding: 12px 14px; max-height: 260px; overflow: auto; }
+.board-words:focus-visible { outline: 3px solid var(--focus); outline-offset: 2px; }
+.board-problem { margin: 0; color: var(--red); font-size: var(--fs-xs); font-weight: 650; line-height: 1.5; }
+.board-failed { border-color: var(--red); }
+.board-read { justify-self: start; min-height: var(--tap); }
+.board-spinner { width: 14px; height: 14px; border: 2px solid var(--line-strong); border-top-color: var(--gold-deep); border-radius: 50%; animation: board-spin 0.9s linear infinite; }
+@keyframes board-spin { to { transform: rotate(360deg); } }
+@media (prefers-reduced-motion: reduce) { .board-spinner { animation: none; border-top-color: var(--line-strong); } }
+.photo-board-line { color: var(--muted); font-size: var(--fs-xs); line-height: 1.5; }

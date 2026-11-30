@@ -27,6 +27,7 @@ const PRECACHE = [
   '/src/app.js',
   '/src/share.js',
   '/src/account.js',
+  '/src/board.js',
   '/src/pwa.js',
   '/src/styles.css',
   '/src/vendor/qrcode.mjs',
@@ -41,7 +42,7 @@ const PRECACHE = [
 ];
 // PRECACHE-END
 
-const VERSION = '07c0d8e79c8e';
+const VERSION = '070ad91da8bc';
 const CACHE_PREFIX = 'lectio-shell-';
 const CACHE_NAME = CACHE_PREFIX + VERSION;
 const SHELL = '/'; // the page. The file behind it is index.html.

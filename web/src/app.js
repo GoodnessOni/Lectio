@@ -1,5 +1,6 @@
 import { initPwa, pwaState, onPwaChange, promptInstall, applyUpdate, dismissUpdate, checkForUpdate, launchedAsApp } from './pwa.js';
 import * as acct from './account.js';
+import * as board from './board.js';
 import { inviteUrl, shareMessage, whatsappUrl, parseInvite, qrSvg, qrPngBlob } from './share.js';
 const $ = (selector, root = document) => root.querySelector(selector);
 const $$ = (selector, root = document) => [...root.querySelectorAll(selector)];
@@ -25,6 +26,11 @@ const state = {
   token: localStorage.getItem(STORE.token) || '',
   memberToken: localStorage.getItem(STORE.memberToken) || '',
   me: null,
+  ai: { boardReading: false },
+  boardBusy: new Set(),
+  boardMessage: new Map(),
+  boardStale: new Set(),
+  boardPoll: null,
   auth: { config: null, account: acct.loadAccount(localStorage), token: '', busy: '', error: '', notice: '', restored: null, devices: null, limit: null, maxDevices: 3, confirmRemove: '' },
   progress: new Map(),
   progressLoaded: '',
@@ -321,6 +327,7 @@ function render() {
     state.focusSelector = '';
     if (target) { target.setAttribute('tabindex', target.getAttribute('tabindex') ?? '-1'); target.focus({ preventScroll: true }); }
   }
+  watchBoardReads();
 }
 function hasSavedClass() {
   return isApiMode() && Boolean(localStorage.getItem(STORE.classId) || state.memberToken || state.token);
@@ -904,7 +911,7 @@ function renderCapture() {
     const form = unplaced && canManagePhoto(photo) && isApiMode()
       ? `<form class="photo-edit-form photo-when" data-photo="${esc(photo.id)}"><label><span class="field-label">How far into the lecture was this?</span><input class="input" id="photo-moment-${esc(photo.id)}" inputmode="numeric" autocomplete="off" placeholder="For example 12:40" aria-describedby="photo-when-help-${esc(photo.id)}" /></label><input type="hidden" id="photo-recaption-${esc(photo.id)}" value="${esc(photo.caption || '')}" /><p class="step-note" id="photo-when-help-${esc(photo.id)}">Minutes and seconds from the start of the recording.</p><button class="button button-gold button-small" type="submit">Save</button><p class="microcopy" id="photo-edit-status-${esc(photo.id)}" role="status" aria-live="polite"></p></form>`
       : '';
-    return `<li class="capture-photo" id="timeline-photo-${esc(photo.id)}"><span class="photo-frame">${url ? `<img src="${esc(url)}" alt="${esc(photo.caption || photo.fileName)}" loading="lazy" />` : '<span class="timeline-photo-placeholder" aria-hidden="true"></span>'}</span><span class="photo-status ${unplaced ? 'needs' : ''}">${unplaced ? 'Needs a time' : esc(placed || 'Added')}</span>${form}</li>`;
+    return `<li class="capture-photo" id="timeline-photo-${esc(photo.id)}"><span class="photo-frame">${url ? `<img src="${esc(url)}" alt="${esc(photo.caption || photo.fileName)}" loading="lazy" />` : '<span class="timeline-photo-placeholder" aria-hidden="true"></span>'}</span><span class="photo-status ${unplaced ? 'needs' : ''}">${unplaced ? 'Needs a time' : esc(placed || 'Added')}</span>${(() => { const line = photo.blob || !isApiMode() ? '' : board.boardBadge(photo, { aiOn: state.ai.boardReading, stale: state.boardStale.has(photo.id) }); return line ? `<span class="photo-board-line">${esc(line)}</span>` : ''; })()}${form}</li>`;
   }).join('');
   const step2 = `<section class="step" aria-labelledby="step-2-title">${stepHead(2, 'Board photos <span class="optional-tag">optional</span>', photos.length > 0, `${photos.length} ${photos.length === 1 ? 'photo' : 'photos'} added`)}
     <p class="step-help">Add photos of the board. Lectio puts each one at the right moment in the lecture.</p>
@@ -1864,6 +1871,70 @@ function renderPhotoManage(photo) {
     </form>
   </details>`;
 }
+// ---- Board photo text: the words read from a photo, with a way to read or re-read it ----
+function boardPanel(photo) {
+  if (photo.blob || !isApiMode()) return '';
+  return board.boardPanelHtml(photo, {
+    esc, aiOn: state.ai.boardReading, canRead: state.ai.boardReading && canManagePhoto(photo),
+    stale: state.boardStale.has(photo.id), busy: state.boardBusy.has(photo.id), message: state.boardMessage.get(photo.id) || '',
+  });
+}
+// Redraw only the board panels, so reading never moves the page or loses the place.
+function refreshBoardPanels() {
+  for (const photo of state.lecture?.photos || []) {
+    for (const node of $$(`[id="board-panel-${CSS.escape(photo.id)}"]`)) {
+      const focused = node.contains(document.activeElement) ? document.activeElement.dataset?.action : null;
+      node.outerHTML = boardPanel(photo);
+      if (focused) document.querySelector(`[id="board-panel-${CSS.escape(photo.id)}"] [data-action="${focused}"]`)?.focus();
+    }
+  }
+}
+async function readBoardPhoto(photoId) {
+  if (state.boardBusy.has(photoId)) return;
+  state.boardBusy.add(photoId); state.boardMessage.delete(photoId); state.boardStale.delete(photoId);
+  refreshBoardPanels();
+  try {
+    const data = await apiRequest(`/v1/photos/${encodeURIComponent(photoId)}/read`, { method: 'POST' });
+    replacePhoto(data.photo);
+  } catch (error) {
+    state.boardMessage.set(photoId, error.code === 'provider_not_configured'
+      ? 'Reading board photos is not switched on yet.'
+      : error.status === 403 ? 'Only the person who added the photo, or an editor, can read it.' : 'Could not reach Lectio to read this photo. Check your connection and try again.');
+  } finally {
+    state.boardBusy.delete(photoId);
+    refreshBoardPanels();
+  }
+}
+// A new photo is read in the background, so ask again every few seconds until it is done.
+function watchBoardReads() {
+  if (state.boardPoll) return; // already watching
+  const waiting = (state.lecture?.photos || []).filter((p) => p.boardStatus === 'pending' && !p.blob && !state.boardStale.has(p.id));
+  if (!state.ai.boardReading || !isApiMode() || !waiting.length) return;
+  let tries = 0;
+  const tick = async () => {
+    tries += 1;
+    try {
+      const fresh = await apiRequest(`/v1/lectures/${encodeURIComponent(state.lecture.id)}`);
+      if (fresh.lecture.id === state.lecture?.id) {
+        for (const photo of fresh.lecture.photos || []) if (state.lecture.photos.some((p) => p.id === photo.id)) replacePhoto(photo);
+      }
+    } catch { /* try again on the next tick */ }
+    const still = (state.lecture?.photos || []).filter((p) => p.boardStatus === 'pending' && !state.boardStale.has(p.id));
+    if (tries >= board.BOARD_POLL_LIMIT) still.forEach((p) => state.boardStale.add(p.id));
+    refreshBoardPanels();
+    if (still.length && tries < board.BOARD_POLL_LIMIT) state.boardPoll = setTimeout(tick, board.BOARD_POLL_MS);
+    else state.boardPoll = null;
+  };
+  state.boardPoll = setTimeout(tick, board.BOARD_POLL_MS);
+}
+async function loadAiStatus() {
+  if (!isApiMode()) return;
+  try {
+    const status = await apiRequest('/v1/ai/status', { noInviteToken: true });
+    state.ai = { boardReading: status?.boardReading === true };
+  } catch { state.ai = { boardReading: false }; }
+  if (state.view !== 'landing') render();
+}
 function renderTimelinePhoto(photo) {
   const url = state.mediaUrls.get(photo.id);
   const active = state.activePhotoId === photo.id;
@@ -1876,6 +1947,7 @@ function renderTimelinePhoto(photo) {
       ${url ? `<img src="${url}" alt="${esc(photo.caption || photo.fileName)}" loading="lazy"/>` : `<span class="timeline-photo-placeholder">Open board photo</span>`}
       <span class="timeline-photo-caption"><strong>${esc(photo.caption || photo.fileName)}</strong><small>${where}</small>${how}${related}</span>
     </button>
+    ${boardPanel(photo)}
     ${renderPhotoManage(photo)}
   </figure>`;
 }
@@ -2747,6 +2819,7 @@ document.addEventListener('click', async (event) => {
     else if (action === 'pwa-dismiss') dismissUpdate();
     else if (action === 'pwa-check') await runUpdateCheck();
     else if (action === 'photo-auto') await photoAuto(actionNode.dataset.photo);
+    else if (action === 'photo-read') await readBoardPhoto(actionNode.dataset.photo);
     else if (action === 'photo-remove') await removePhoto(actionNode.dataset.photo);
     else if (action === 'marker-add') addMarker(actionNode.dataset.segment);
     else if (action === 'marker-remove') removeMarker(actionNode.dataset.markerId);
@@ -2889,6 +2962,7 @@ if (!initialToken || alreadyInClass) {
 // Ask the class service whether sign-in is switched on. Until it says yes, none of the sign-in screens exist.
 (async () => {
   await loadAuthConfig();
+  await loadAiStatus();
   if (signInReturn?.accessToken && authOn()) {
     await sleepUntilClassSettled();
     await completeSignIn(signInReturn.accessToken);
