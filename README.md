@@ -32,6 +32,10 @@ To work on the website, serve the `web/` folder as static files (for example `py
 
 ## Developer documentation
 
+Classes are student groups. Each class holds its courses, each with its own weekly times, and lessons are recorded inside a course.
+
+By default the API keeps data in SQLite and media on its own disk. For a host whose disk is temporary, it can keep data in PostgreSQL and media in a private Supabase Storage bucket instead; see [Hosted storage](backend/README.md#hosted-storage).
+
 Shared field names, routes, and behavior are defined in [contract.md](contract.md). Propose changes there before renaming anything. API setup and operation are in [backend/README.md](backend/README.md). Route coverage is in [backend/API_CHECKLIST.md](backend/API_CHECKLIST.md).
 
 ## Help

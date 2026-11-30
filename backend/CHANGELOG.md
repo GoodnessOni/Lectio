@@ -1,5 +1,22 @@
 # Lectio backend changelog
 
+## 2026-11-30 (Africa/Lagos) - Class > Courses
+
+- A class is a student group with a name (`name`, with optional `level`, `department`, `session`). Create Class no longer asks for a course code. A class starts with no courses.
+- Courses (the old subjects) gain `units`, `lecturer` and a weekly `schedule` of day, start, end and venue. New routes: `GET` and `POST /v1/classes/{id}/courses`, `PATCH` and `DELETE /v1/courses/{id}`, `PUT /v1/courses/{id}/schedule`, and `PATCH /v1/classes/{id}`. Who may change courses is set by `LECTIO_COURSE_ROLE` (default `editor`).
+- Lessons belong to a course (`courseId`, `courseTitle`). A class with no course answers `400` `course_required`. A course with lessons cannot be removed (`409` `course_has_lessons`). Course codes are unique in a class (`409` `course_exists`).
+- Older clients keep working: `POST /v1/classes` still accepts `courseCode` and `title`, and `subjects`, `subjectId` and `/subjects` still answer.
+- Schema version 8: three columns on `classes`, two on `subjects`, and a `course_slots` table. Every class without a course gets one built from its old course code and title, and its lessons move into it.
+- New tests in `tests/test_courses.py`, including the migration on both database engines.
+
+## 2026-11-30 (Africa/Lagos) - hosted storage
+
+- Data can live in PostgreSQL: set `DATABASE_URL`. SQLite stays the default. Both engines run the same numbered migrations (schema version 8) and the same queries. Write sections are serialised with an advisory lock, and a dropped connection is reopened.
+- Media can live in a private Supabase Storage bucket: set `SUPABASE_URL` and `SUPABASE_SERVICE_KEY` (`SUPABASE_BUCKET` is optional). The local disk stays the default. Files are still served through `GET /v1/media/{assetId}` after the token check, so the bucket stays private. A file above 40 MB is stored as parts and read back whole, because Supabase Free refuses objects above 50 MB.
+- A storage outage answers `503` `storage_unavailable` (`retryable: true`). The connection string and key are never logged or shown in settings output.
+- The whole test suite also runs against PostgreSQL with a stand-in for Supabase Storage (`LECTIO_TEST_BACKEND=postgres`). New tests in `tests/test_database.py` and `tests/test_storage.py`.
+- Not built yet: importing an existing SQLite database and media folder into these services.
+
 ## 2026-11-30 (Africa/Lagos) - GraphSense in packs
 
 - Members add a graph to a lesson from typed or pasted numbers (`POST /v1/lectures/{id}/graphs`). The service writes a plain description from the numbers and makes a stereo WAV of about nine seconds: pitch follows the value, the sound moves from the left ear to the right, a tick marks the start, two ticks the end, a high tick each zero crossing. No AI is used for either.

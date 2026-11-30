@@ -12,6 +12,12 @@ Routes and JSON field names follow `contract.md`. No silent renames.
 | POST | `/v1/classes/{classId}/invite/rotate` | 200, editor or owner |
 | DELETE | `/v1/classes/{classId}/invite` | 200, editor or owner |
 | DELETE | `/v1/classes/{classId}` | 204 |
+| PATCH | `/v1/classes/{classId}` | 200, editor or owner |
+| GET | `/v1/classes/{classId}/courses` | 200 |
+| POST | `/v1/classes/{classId}/courses` | 201, `course_role` (editor by default); `/subjects` is the older name |
+| PATCH | `/v1/courses/{courseId}` | 200, same role |
+| PUT | `/v1/courses/{courseId}/schedule` | 200, same role |
+| DELETE | `/v1/courses/{courseId}` | 204, 409 while it has lessons |
 | POST | `/v1/classes/{classId}/lectures` | 201 |
 | GET | `/v1/lectures/{lectureId}` | 200 |
 | DELETE | `/v1/lectures/{lectureId}` | 204 |
@@ -49,6 +55,7 @@ Worker order: rank every recording, choose auto or requested id, set pending tar
 - If basic cleanup fails, the job still continues and `cleanup.applied` is `false`. The original file is kept.
 - Draft lectures use empty arrays for `recordings`, `photos`, and `questions`. `notes`, `transcript`, `cleanup`, and `selection` stay `null` until a successful revision (selection may appear earlier once a target is chosen).
 - CORS is an exact origin list from `CORS_ORIGINS`. There is no wildcard.
+- `DATABASE_URL` switches data to PostgreSQL and `SUPABASE_URL` with `SUPABASE_SERVICE_KEY` switch media to a private Supabase Storage bucket. Without them: SQLite and the local disk. Neither value is logged.
 - Ranking is a simple energy, noise-floor, clipping, and relative-duration heuristic. It is not a speech recognizer and has not been tested in a real lecture hall.
 
 ## Not implemented, on purpose

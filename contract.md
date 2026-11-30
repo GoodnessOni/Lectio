@@ -26,7 +26,7 @@ Full-length lectures are supported. There is no per-recording duration cap by de
 
 ## Core rules
 
-1. Same lecture is a manual grouping. A lecture (also called a lesson) belongs to one subject, and a subject belongs to one class. People add extra recordings to that lecture. The backend must not guess duplicates or merge lectures.
+1. Same lecture is a manual grouping. A lecture (also called a lesson) belongs to one course, and a course belongs to one class. People add extra recordings to that lecture. The backend must not guess duplicates or merge lectures.
 2. Rank first, transcribe once. The worker scores each recording with simple audio heuristics, chooses one (or uses a requested `recordingId`), then transcribes only that file, so we do not pay to transcribe every copy.
 3. Heuristics are a guide, not a guarantee. The UI must say ranking can be wrong, and that the student should listen and override if needed.
 4. Process is idempotent. Process and Reprocess publish notes, so they need the `editor` or `owner` role. A second Process call returns the existing job and does not start another transcription. To change the published recording or redo work, call Reprocess with an optional `recordingId`. There is no separate selection endpoint. A successful first process sets `revision` to 1. Later successful reprocess runs increment `revision` by 1 and replace transcript, notes, questions, cleanup, and published selection together, in one step.
@@ -39,7 +39,7 @@ Full-length lectures are supported. There is no per-recording duration cap by de
 
 Shared shape. The canonical full example is `lecture.fixture.json`. Use these names exactly.
 
-Top-level fields: `id`, `classId`, `subjectId`, `subjectCode`, `subjectTitle`, `courseCode` (same as `subjectCode`, kept for older clients), `viewer`, `publishedAt`, `publishedBy`, `markers`, `reviewPending`, `review`, `title`, `lectureDate`, `status`, `revision`, `createdAt`, `updatedAt`, `error`, `job`, `recordings`, `selection`, `cleanup`, `transcript`, `notes`, `photos`, `graphs`, `questions`, `export`.
+Top-level fields: `id`, `classId`, `courseId`, `courseCode`, `courseTitle`, `subjectId`, `subjectCode`, `subjectTitle` (the three `subject` names are the older names of the course fields, kept for older clients), `viewer`, `publishedAt`, `publishedBy`, `markers`, `reviewPending`, `review`, `title`, `lectureDate`, `status`, `revision`, `createdAt`, `updatedAt`, `error`, `job`, `recordings`, `selection`, `cleanup`, `transcript`, `notes`, `photos`, `graphs`, `questions`, `export`.
 
 `status`: `draft` | `processing` | `ready` | `failed`.
 
@@ -166,12 +166,12 @@ Do not log names, tokens, or file names to the browser console. Recordings are p
 
 ### Roles
 
-Class > Subject > Lesson. A class is a group of students. A subject is one course in that class (code and title). A lesson is one lecture inside a subject.
+Class > Course > Lesson. A class is a group of students with a name, for example "300L Systems Engineering, Class of 2029", with an optional level, department and session. A course is one thing the class studies in a semester (code, title, optional units and lecturer), usually around ten, each with its own weekly times. A lesson is one lecture inside a course. Courses were called subjects before schema version 8, and the older routes and field names still answer.
 
 | Role | What the person can do |
 | --- | --- |
 | `member` | Join, read and study every lesson, create a lesson, record, upload recordings and photos, download the study pack. |
-| `editor` | Everything a member can do, plus publish and reprocess notes, add subjects, delete a lesson, see the member list and the invitation, and replace or cancel the invitation. |
+| `editor` | Everything a member can do, plus publish and reprocess notes, add, change and remove courses (the lowest role for this is set by `LECTIO_COURSE_ROLE`, default `editor`), change the class details, delete a lesson, see the member list and the invitation, and replace or cancel the invitation. |
 | `owner` | Everything an editor can do, plus change roles between `member` and `editor`, and delete the class. |
 
 The person who creates a class is its owner. Everyone who joins starts as a member. A caller who lacks the role gets `403` with `error.code` `forbidden` and `error.details` of `{ "requiredRole": "editor", "yourRole": "member" }`.
@@ -186,21 +186,27 @@ Joining twice with the same name is refused with `409` `name_taken`, because a n
 
 `POST /v1/classes`
 
-Request: `{ "courseCode": "MEE 301", "title": "Fluid Mechanics", "createdByDisplayName": "Goodness" }`
+Request: `{ "name": "300L Systems Engineering, Class of 2029", "level": "300L", "department": "Systems Engineering", "session": "2025/2026", "createdByDisplayName": "Goodness", "courses": [ ...optional, same shape as a course below ] }`. Only `name` and `createdByDisplayName` are required. `level`, `department` and `session` are optional text. `courses` is optional (at most 40); courses can also be added later.
 
-Response `201`: `{ "class": { "id": "cls_4Hk9Pz", "courseCode": "MEE 301", "title": "Fluid Mechanics", "inviteToken": "tok_...", "createdAt": "2026-11-10T10:00:00Z" }, "member": { "displayName": "Goodness", "role": "owner", "memberToken": "mem_..." }, "subject": { "id": "sub_...", "classId", "code": "MEE 301", "title": "Fluid Mechanics", "createdAt", "lessonCount": 0 } }`
+Response `201`: `{ "class": { "id": "cls_4Hk9Pz", "name": "300L Systems Engineering, Class of 2029", "level": "300L", "department": "Systems Engineering", "session": "2025/2026", "title": "300L Systems Engineering, Class of 2029", "courseCode": null, "inviteToken": "tok_...", "createdAt": "2026-11-10T10:00:00Z" }, "member": { "displayName": "Goodness", "role": "owner", "memberToken": "mem_..." }, "courses": [ ...Course ], "subject": null }`
 
-The first subject is built from `courseCode` and `title`. Save `memberToken`. It is shown once.
+A new class has no courses until some are added. `title` repeats `name`, and `courseCode` is the code of the first course or `null`; both are kept for older clients. `subject` is the first course or `null`. Save `memberToken`. It is shown once.
+
+An older client may still send `{ "courseCode": "MEE 301", "title": "Fluid Mechanics", "createdByDisplayName": "Goodness" }`. The class is then named after `title` and that one course is created.
+
+`PATCH /v1/classes/{classId}` (editor or owner)
+
+Request: any of `name`, `level`, `department`, `session` (`null` or empty clears the optional ones). Response `200`: `{ "class": { ... } }`.
 
 `POST /v1/classes/join`
 
 Request: `{ "inviteToken": "tok_...", "displayName": "David" }`
 
-Response `200`: `{ "class": { "id", "courseCode", "title" }, "member": { "displayName": "David", "role": "member", "memberToken": "mem_...", "claimedExistingName": false } }`
+Response `200`: `{ "class": { "id", "name", "level", "department", "session", "title", "courseCode" }, "member": { "displayName": "David", "role": "member", "memberToken": "mem_...", "claimedExistingName": false } }`
 
 `GET /v1/classes/{classId}`
 
-Response `200`: `{ "class": { "id", "courseCode", "title", "inviteToken", "createdAt" }, "me": { "role", "displayName" }, "subjects": [{ "id", "classId", "code", "title", "createdAt", "lessonCount" }], "lectures": [{ "id", "title", "lectureDate", "status", "revision", "updatedAt", "subjectId" }] }`
+Response `200`: `{ "class": { "id", "name", "level", "department", "session", "title", "courseCode", "inviteToken", "createdAt" }, "me": { "role", "displayName" }, "courses": [Course], "subjects": [Course], "lectures": [{ "id", "title", "lectureDate", "status", "revision", "updatedAt", "courseId", "subjectId" }] }`. `subjects` repeats `courses` for older clients.
 
 `inviteToken` is `null` for a member. Editors and the owner receive it, together with `inviteActive` (`true` or `false`), `inviteChangedAt` and `inviteChangedBy` (the display name of the person who last replaced or cancelled it, or `null`). For a member those three are `null`. While invitations are cancelled, `inviteToken` is `null` and `inviteActive` is `false`.
 
@@ -222,11 +228,29 @@ Response `200`: `{ "members": [{ "displayName", "role", "joinedAt", "claimed" }]
 
 Request: `{ "displayName": "David", "role": "editor" }`. `role` is `member` or `editor`. The owner's role cannot be changed. Response `200`: `{ "member": { ... } }`.
 
-`POST /v1/classes/{classId}/subjects` (editor or owner)
+### Courses
 
-Request: `{ "code": "MEE 305", "title": "Thermodynamics" }`. Response `201`: `{ "subject": { ... } }`.
+Course: `{ "id": "sub_...", "classId", "code": "GET 305", "title": "Engineering Statistics and Data Analytics", "units": 3, "lecturer": "Dr. Okafor", "schedule": [{ "id", "day": "mon", "start": "08:00", "end": "09:00", "venue": "Room 4" }], "createdBy", "createdAt", "lessonCount": 0 }`. `units` (0 to 30) and `lecturer` are `null` when not given. `schedule` lists the weekly times in week order. `day` is `mon`, `tue`, `wed`, `thu`, `fri`, `sat` or `sun` (a full name such as `Tuesday` is accepted and shortened), `start` and `end` are 24 hour `HH:MM` and `end` must be after `start`, `venue` is optional. A course has at most 14 weekly times and a class at most 40 courses. The course code is unique inside a class, ignoring case.
 
-`DELETE /v1/classes/{classId}` (owner) removes the class, its subjects, lessons and media. Response `204`.
+`GET /v1/classes/{classId}/courses` (any member). Response `200`: `{ "courses": [Course] }`.
+
+`POST /v1/classes/{classId}/courses` (editor or owner by default)
+
+Request: `{ "code": "GET 305", "title": "Engineering Statistics and Data Analytics", "units": 3, "lecturer": "Dr. Okafor", "schedule": [ ... ] }`. Only `code` and `title` are required. Response `201`: `{ "course": Course }`. `409` `course_exists` when the code is already used in the class. `POST /v1/classes/{classId}/subjects` is the older name; it answers with both `subject` and `course`.
+
+`PATCH /v1/courses/{courseId}` (same role)
+
+Request: any of `code`, `title`, `units`, `lecturer`, `schedule`. Only the fields sent change. `schedule` replaces the whole timetable of the course. Response `200`: `{ "course": Course }`.
+
+`PUT /v1/courses/{courseId}/schedule` (same role)
+
+Request: `{ "schedule": [ ... ] }`. Replaces the weekly times. Response `200`: `{ "course": Course }`.
+
+`DELETE /v1/courses/{courseId}` (same role)
+
+Response `204`. A course that still has lessons is refused with `409` `course_has_lessons`; remove its lessons first.
+
+`DELETE /v1/classes/{classId}` (owner) removes the class, its courses and their weekly times, lessons and media. Response `204`.
 
 No endpoint lists all classes.
 
@@ -234,7 +258,7 @@ No endpoint lists all classes.
 
 `POST /v1/classes/{classId}/lectures`
 
-Request: `{ "title": "Week 3: Bernoulli's Equation", "lectureDate": "2026-11-09", "subjectId": "sub_..." }`. `subjectId` is optional and defaults to the class's first subject. Any member can create a lesson.
+Request: `{ "title": "Week 3: Bernoulli's Equation", "lectureDate": "2026-11-09", "courseId": "sub_..." }`. `courseId` (or the older `subjectId`) says which course the lesson belongs to. It defaults to the class's first course, and a class with no course yet answers `400` `course_required`. Any member can create a lesson.
 
 Response `201`: `{ "lecture": { ...Lecture, status "draft", revision 0, job null, empty arrays, selection null } }`
 
@@ -415,7 +439,7 @@ Not built yet (planned): lessons readable offline inside the app, uploads that f
 ## Frontend screens (mobile-first)
 
 1. Landing. Use the two-sentence product intro above. Buttons: Create class, Join class. Join accepts a pasted token, a pasted invitation link, or a `#token=` fragment link. A link may also carry `&lesson=<lectureId>`, which opens that lesson after joining (an id that is not in the class is ignored). Someone who is already in the class that the link belongs to is not asked to join again.
-2. Class workspace. Class name, subjects with their lessons and status, Create lesson, Add subject (editor), People and roles (editor, owner), Share with classmates (editor, owner; see 2b). Members see a plain note that only editors publish. Empty state: "No lessons yet. Create one and upload a recording."
+2. Class workspace. Class name with its level, department and session, courses with their weekly times, lecturer, units and lessons and status, a weekly timetable of all courses, Create lesson, Add course and Edit course (editor), People and roles (editor, owner), Share with classmates (editor, owner; see 2b). Members see a plain note that only editors publish. Empty state: "No lessons yet. Create one and upload a recording."
 2b. Share with classmates (editor and owner only, because members never see the invitation). The dialog also has "Replace this link" and "Cancel the link", each with a plain confirmation that the old link and QR code stop working and that people who are already in the class stay in. While the link is cancelled, the dialog says so and offers "Create a new link". It shows who last changed the link and when. A dialog shows the invitation link, a "Share on WhatsApp" link (`https://wa.me/?text=` with a short message and the link, opened in a new tab), "Share another way" where the browser offers the system share sheet, "Copy link", and a QR code of the same link with "Download the QR code (PNG)". Opened from a lesson, the dialog asks what the link should open (the class home or that lesson) and the lesson link adds `&lesson=<lectureId>`. The link is `<site address>#token=<invitation>`. The invitation stays after the `#`, which a browser does not send to the website. The QR code is drawn in the browser (black on white, quiet border, error correction M), so the invitation is not sent to any outside service. A plain warning says anyone with the link joins as a member.
 3. Lecture capture, upload, and compare. Before any record or upload, a required checkbox: "I have permission from the lecturer and anyone clearly recorded to use this audio and these photos for this class demo." Leave Record and Upload disabled until it is checked. This is a UI consent step, not legal clearance. We do not claim it is. Offer Record and Upload. Record must be started by a user click. It needs a secure context (HTTPS or localhost) and microphone permission. Use `MediaRecorder` with a MIME type the browser actually reports as supported, preferring `audio/mp4` when `MediaRecorder.isTypeSupported` says so, otherwise `audio/webm` or `audio/ogg`. If Record is not available (no API, no permission, insecure page, or no supported MIME), hide or disable it and say to use Upload instead. Check size and duration before send. Upload up to 3 recordings and optional board photos. Each photo can be placed by a typed moment (seconds, mm:ss or h:mm:ss) or, when that is left empty, from the time it was taken. Several photos can be chosen at once. Start Process. Poll `GET .../job` and stop only when `job.status` is `succeeded` or `failed`. Refresh `GET .../lectures/{id}` to show `job.stage`, quality cards, flags, and the short reason. Highlight the published pick, and show a pending pick separately if `pendingRecordingId` is set. A student may choose another recording and confirm Reprocess (`{ "recordingId" }`). If flags include `possibly_incomplete` or `suspect`, warn them to listen first. Disable upload, record, and reprocess while `job.status` is `queued` or `running`.
 4. Notes and quiz. Play published selected audio (toggle original and cleaned when both exist) using blob object URLs from `GET /v1/media/{assetId}`. Revoke those URLs when leaving the screen. Each note section has a source control. Tapping it seeks the audio and highlights the segment text. Photos appear near their timestamp and are tappable to jump there (also via blob URLs). Quiz: choose an answer, then show precomputed correct or incorrect feedback and the explanation. A source control jumps to the segment. Do not fetch new AI text here. If a reprocess is running or has failed, keep showing the published revision and say so clearly.
@@ -460,3 +484,5 @@ Also mock locally (not API): `draft` with one unranked recording; `processing` a
 - 2026-11-10: Documentation wording updated so the contract describes the product and API, not a competition or personal assignment. API names, routes, and behavior are unchanged.
 - 2026-11-10, later the same day: v0.1 updated. Media endpoint and blob object URLs. Embedded offline manifest (no file:// fetch). Reprocess with optional `recordingId` replaces a separate selection route. Pending vs published selection. Polling stops on `job.status`. In-browser MediaRecorder plus upload fallback, with WebM and Ogg accepted. Offline viewer assets are delivered by the frontend and packaged by the backend.
 - 2026-11-10: v0.1 proposed. Contract, README, and `lecture.fixture.json`.
+- 2026-11-30: Class > Course > Lesson. A class now has a `name` (with optional `level`, `department`, `session`) instead of a course code. Courses (the old subjects) gain `units`, `lecturer` and a weekly `schedule`. Added `PATCH /v1/classes/{id}`, `GET/POST /v1/classes/{id}/courses`, `PATCH/DELETE /v1/courses/{id}`, `PUT /v1/courses/{id}/schedule`, `courseId`, `courseTitle`, `courses`, and the errors `course_exists`, `course_has_lessons`, `course_required`. The older `subjects`, `subjectId` and `courseCode`/`title` request shape still work. Existing classes keep every lesson; a class without a course gets one built from its old course code and title. Schema version 8.
+- 2026-11-30: Hosted storage. The API can keep data in PostgreSQL (`DATABASE_URL`) and media in a private Supabase Storage bucket (`SUPABASE_URL`, `SUPABASE_SERVICE_KEY`). No route or field changed. A storage outage answers `503` `storage_unavailable` with `retryable: true`.
