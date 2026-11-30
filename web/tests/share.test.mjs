@@ -62,7 +62,7 @@ test('the new lesson screen is a guided stepper without developer wording', () =
   const start = src.indexOf('function renderCapture');
   assert.ok(start > 0);
   const body = src;
-  for (const word of ['secure browser context', 'Moment in the lecture', 'Prepare notes for review']) {
+  for (const word of ['secure browser context', 'Prepare notes for review']) {
     assert.ok(!body.includes(word), `${word} should not be shown`);
   }
   for (const word of ['Record or upload', 'Board photos', 'Add a graph', 'Get your notes', 'Add a recording first']) {

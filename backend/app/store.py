@@ -217,14 +217,37 @@ def member_by_name(db: Database, class_id: str, display_name: str) -> dict | Non
 
 
 def member_by_token(db: Database, token: str) -> dict | None:
+    """The member a personal token belongs to.
+
+    A token is either a member's own, or one issued to a device of the member's account (device_tokens).
+    A member that was merged into another member of the same account answers as the one it was merged into.
+    """
     row = db.execute("SELECT * FROM members WHERE member_token = ?", (token,)).fetchone()
-    return dict(row) if row else None
+    if row is None:
+        held = db.execute(
+            "SELECT t.class_id AS class_id, t.display_name AS display_name FROM device_tokens t "
+            "JOIN devices d ON d.id = t.device_id WHERE t.token = ? AND d.revoked_at IS NULL",
+            (token,),
+        ).fetchone()
+        if held is None:
+            return None
+        row = db.execute(
+            "SELECT * FROM members WHERE class_id = ? AND display_name = ?", (held["class_id"], held["display_name"])
+        ).fetchone()
+    if row is None:
+        return None
+    member = dict(row)
+    if member.get("merged_into"):
+        target = member_by_name(db, member["class_id"], member["merged_into"])
+        if target is not None:
+            return target
+    return member
 
 
 def members_for_class(db: Database, class_id: str) -> list[dict]:
     rows = db.execute(
-        "SELECT class_id, display_name, role, created_at, claimed_at FROM members "
-        "WHERE class_id = ? ORDER BY created_at ASC, rowid ASC",
+        "SELECT class_id, display_name, role, created_at, claimed_at, account_id, signin_due_at FROM members "
+        "WHERE class_id = ? AND merged_into IS NULL ORDER BY created_at ASC, rowid ASC",
         (class_id,),
     ).fetchall()
     return [dict(r) for r in rows]
@@ -269,6 +292,7 @@ def serialize_member(member: dict) -> dict:
         "role": member["role"],
         "joinedAt": member["created_at"],
         "claimed": bool(member.get("member_token") or member.get("claimed_at")),
+        "signedIn": bool(member.get("account_id")),
     }
 
 

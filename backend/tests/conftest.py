@@ -66,6 +66,9 @@ def fake_supabase(monkeypatch):
 
     fake = FakeSupabaseStorage()
     monkeypatch.setattr(storage, "TEST_TRANSPORT", fake.transport)
+    from app import auth
+
+    monkeypatch.setattr(auth, "TEST_TRANSPORT", fake.transport)
     return fake
 
 

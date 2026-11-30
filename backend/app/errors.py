@@ -9,13 +9,15 @@ from starlette.requests import Request
 
 class AppError(Exception):
     def __init__(
-        self, status_code: int, code: str, message: str, retryable: bool = False, details: dict | None = None
+        self, status_code: int, code: str, message: str, retryable: bool = False, details: dict | None = None,
+        headers: dict | None = None,
     ):
         self.status_code = status_code
         self.code = code
         self.message = message
         self.retryable = retryable
         self.details = details
+        self.headers = headers
         super().__init__(message)
 
     def as_body(self) -> dict:
@@ -36,7 +38,7 @@ def http_error(status_code: int, code: str, message: str, retryable: bool = Fals
 
 
 async def app_error_handler(_request: Request, exc: AppError) -> JSONResponse:
-    return JSONResponse(status_code=exc.status_code, content=exc.as_body())
+    return JSONResponse(status_code=exc.status_code, content=exc.as_body(), headers=exc.headers)
 
 
 async def http_exception_handler(_request: Request, exc: HTTPException) -> JSONResponse:

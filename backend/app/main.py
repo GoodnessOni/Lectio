@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
 import math
@@ -18,12 +19,13 @@ from fastapi.responses import JSONResponse, Response
 from starlette.concurrency import run_in_threadpool
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
-from . import graphsense
+from . import accounts, graphsense
 from . import photos as photos_mod
 from . import audio, exporter, review, storage, store
 from .audio import DecodeError
+from .auth import AuthError, AuthUnavailable, SupabaseAuth
 from .config import Settings, load_settings
-from .db import open_database
+from .db import Database, open_database
 from .errors import (
     AppError,
     app_error_handler,
@@ -31,7 +33,8 @@ from .errors import (
     storage_error_handler,
     unhandled_error_handler,
 )
-from .ids import new_id
+from .ids import new_id, utc_now
+from .ratelimit import RateLimiter, client_ip
 from .pipeline import JobRunner, Pipeline
 from .provider import provider_from_settings
 from .sniff import SniffError, sniff_audio, sniff_image
@@ -230,16 +233,42 @@ def _class_from_token(db: Database, token: str) -> dict:
     return cls
 
 
+def _signin_view(settings: Settings, db: Database, member: dict) -> tuple[str, dict | None]:
+    """The role a member can use right now, and what they still have to do about signing in.
+
+    Owners and editors (and the planned lecturer, admin and premium roles) are tied to an account.
+    Someone who had the role before sign-in existed is not locked out: with role_signin=grace they
+    keep it for role_grace_days from the first time they are seen, then act as a member until they
+    sign in (nothing they can read goes away). With role_signin=on that happens at once, and with
+    off nothing changes. Without the Google sign-in configured nothing is enforced at all.
+    """
+    role = member["role"]
+    mode = settings.role_signin
+    if mode == "off" or not settings.auth_enabled or member.get("account_id") or not accounts.role_needs_account(role):
+        return role, None
+    due = member.get("signin_due_at")
+    if due is None and mode == "grace":
+        due = accounts.due_in(settings.role_grace_days)
+        with db.immediate():
+            accounts.set_signin_due(db, member["class_id"], member["display_name"], due)
+    overdue = mode == "on" or (due is not None and due <= utc_now())
+    return ("member" if overdue else role), {
+        "required": True, "overdue": overdue, "dueAt": due, "keepsRole": role,
+    }
+
+
 def _actor(request: Request) -> dict:
     """Who is calling. A personal member token gives a named member with a stored role.
 
     A request with only the class invitation is treated as an unnamed caller whose role comes from
-    the LECTIO_LEGACY_INVITE_ROLE setting (member by default).
+    the LECTIO_LEGACY_INVITE_ROLE setting (member by default). With sign-in enforced, an unnamed caller
+    can never act above member, because there is no one to tie the role to.
     """
     cached = getattr(request.state, "actor", None)
     if cached is not None:
         return cached
     db = request.app.state.db
+    settings: Settings = request.app.state.settings
     member_token = (request.headers.get(MEMBER_HEADER) or "").strip()
     if member_token:
         member = store.member_by_token(db, member_token)
@@ -248,16 +277,18 @@ def _actor(request: Request) -> dict:
         cls = store.class_by_id(db, member["class_id"])
         if cls is None:
             raise AppError(401, "unauthorized", "Invalid member token.")
-        actor = {"class": cls, "role": member["role"], "name": member["display_name"], "via": "member"}
+        role, signin = _signin_view(settings, db, member)
+        actor = {
+            "class": cls, "role": role, "name": member["display_name"], "via": "member",
+            "member": member, "signin": signin,
+        }
     else:
         token = _require_token(request)
         cls = _class_from_token(db, token)
-        actor = {
-            "class": cls,
-            "role": request.app.state.settings.legacy_invite_role,
-            "name": None,
-            "via": "invite",
-        }
+        role = settings.legacy_invite_role
+        if settings.role_signin != "off" and settings.auth_enabled and accounts.role_needs_account(role):
+            role = "member"
+        actor = {"class": cls, "role": role, "name": None, "via": "invite", "member": None, "signin": None}
     request.state.actor = actor
     return actor
 
@@ -430,13 +461,19 @@ def create_app(
     app.state.provider = ai
     app.state.runner = runner
     app.state.pipeline = pipeline
+    limiter = RateLimiter()
+    app.state.limiter = limiter
+    auth_client = (
+        SupabaseAuth(settings.supabase_url, settings.supabase_service_key) if settings.auth_enabled else None
+    )
+    app.state.auth = auth_client
 
     app.add_middleware(
         CORSMiddleware,
         allow_origins=list(settings.cors_origins),
         allow_credentials=False,
         allow_methods=["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
-        allow_headers=["X-Invite-Token", "X-Member-Token", "Content-Type", "Accept"],
+        allow_headers=["X-Invite-Token", "X-Member-Token", "Authorization", "Content-Type", "Accept"],
         max_age=600,
     )
     # Multipart wrapper bytes are allowed a 1 MB margin on top of the file cap.
@@ -513,6 +550,16 @@ def create_app(
         """
         body = await _optional_json(request)
         created_by = _clean_text(body.get("createdByDisplayName"), "createdByDisplayName", max_len=80)
+        # With role_signin=on, the owner role needs a sign-in from the first moment. In grace mode a
+        # sign-in is optional here and the new owner has role_grace_days to add one.
+        needs_signin = auth_client is not None and settings.role_signin == "on"
+        has_bearer = request.headers.get("authorization", "").lower().startswith("bearer ")
+        identity = None
+        device_key = device_label = None
+        if has_bearer or needs_signin:
+            _limit(request, "account", client_ip(request, settings.proxy_hops), settings.account_rate_ip)
+            identity = await run_in_threadpool(_verified_identity, request)
+            device_key, device_label = _device_fields(body)
         legacy_code = None
         if body.get("name") is None and body.get("courseCode") is not None:
             legacy_code = _clean_text(body.get("courseCode"), "courseCode", max_len=80)
@@ -540,6 +587,16 @@ def create_app(
                 db, name, created_by, level=level, department=department, session=session,
                 legacy_course_code=legacy_code,
             )
+            if identity is not None:
+                account = accounts.upsert_account(db, identity["sub"], identity["email"], identity["name"])
+                try:
+                    device = accounts.register_device(db, account["id"], device_key, device_label, settings.max_devices)
+                except accounts.DeviceLimit as exc:
+                    raise _device_limit_error(exc, device_key) from exc
+                owner_row = store.member_by_name(db, cls["id"], created_by)
+                accounts.link_member(db, owner_row, account, device)
+            elif auth_client is not None and settings.role_signin == "grace":
+                accounts.set_signin_due(db, cls["id"], created_by, accounts.due_in(settings.role_grace_days))
             for fields, slots in prepared:
                 course = store.create_subject(
                     db, cls["id"], fields["code"], fields["title"], created_by, fields["units"], fields["lecturer"]
@@ -572,9 +629,12 @@ def create_app(
 
     @app.post("/v1/classes/join")
     async def join_class(request: Request):
+        _limit(request, "join-ip", client_ip(request, settings.proxy_hops), settings.join_rate_ip)
         body = await _optional_json(request)
         token = _clean_text(body.get("inviteToken"), "inviteToken", max_len=200)
         name = _clean_text(body.get("displayName"), "displayName", max_len=80)
+        # A link only ever makes a plain member. Any role, account or privilege in the request is ignored.
+        _limit(request, "join-class", hashlib.sha256(token.encode()).hexdigest()[:24], settings.join_rate_class)
         with db.immediate():
             cls = store.class_by_token(db, token)
             if cls is None:
@@ -586,6 +646,7 @@ def create_app(
                     "name_taken",
                     "That name is already used in this class on another device. Choose a different name, "
                     "or ask the class owner for help.",
+                    details={"canSignIn": _can_sign_in()},
                 )
         return {
             "class": {
@@ -600,6 +661,192 @@ def create_app(
                 "claimedExistingName": outcome == "claimed",
             },
         }
+
+    # ---- accounts: optional sign-in, device cap, abuse limits
+
+    def _limit(request: Request, bucket: str, key: str, limit: int) -> None:
+        wait = limiter.hit(f"{bucket}:{key}", limit, settings.rate_window_sec)
+        if wait is not None:
+            raise AppError(
+                429, "rate_limited", "Too many attempts. Wait a few minutes and try again.",
+                retryable=True, headers={"Retry-After": str(wait)},
+            )
+
+    def _verified_identity(request: Request) -> dict:
+        if auth_client is None:
+            raise AppError(404, "auth_disabled", "Sign-in is not switched on for this service.")
+        header = request.headers.get("authorization", "")
+        if not header.lower().startswith("bearer ") or not header[7:].strip():
+            raise AppError(401, "sign_in_required", "Sign in to continue.")
+        try:
+            return auth_client.verify(header[7:])
+        except AuthError as exc:
+            raise AppError(401, "sign_in_invalid", str(exc)) from exc
+        except AuthUnavailable as exc:
+            raise AppError(503, "auth_unavailable", "Sign-in could not be checked. Try again shortly.", retryable=True) from exc
+
+    def _device_fields(body: dict) -> tuple[str, str | None]:
+        key = _clean_text(body.get("deviceKey"), "deviceKey", max_len=80)
+        if len(key) < 16:
+            raise AppError(400, "invalid_request", "deviceKey must be at least 16 characters.")
+        label = _clean_optional(body.get("deviceLabel"), "deviceLabel", max_len=80)
+        return key, label
+
+    def _device_limit_error(exc: accounts.DeviceLimit, current_key: str | None = None) -> AppError:
+        return AppError(
+            409, "device_limit",
+            f"This account is already used on {exc.limit} devices. Remove one to add this device.",
+            details={"limit": exc.limit, "devices": [accounts.serialize_device(d, current_key) for d in exc.devices]},
+        )
+
+    def _can_sign_in() -> bool:
+        return auth_client is not None
+
+    def _me_payload(actor: dict) -> dict:
+        member = actor.get("member")
+        out = {"role": actor["role"], "displayName": actor["name"]}
+        if member is None:
+            return out
+        linked = bool(member.get("account_id"))
+        out["linked"] = linked
+        out["signIn"] = actor.get("signin")
+        out["progressCount"] = accounts.progress_count(db, member["class_id"], member["display_name"])
+        if linked:
+            account = accounts.account_by_id(db, member["account_id"])
+            out["email"] = account["email"] if account else None
+        return out
+
+    @app.get("/v1/auth/config")
+    def auth_config():
+        """What the web page needs to offer sign-in. Nothing secret."""
+        return {
+            "enabled": _can_sign_in(),
+            "provider": "google" if _can_sign_in() else None,
+            "supabaseUrl": settings.supabase_url if _can_sign_in() else None,
+            "roleSignIn": settings.role_signin if _can_sign_in() else "off",
+            "graceDays": settings.role_grace_days,
+            "maxDevices": settings.max_devices,
+            "phone": "planned",
+        }
+
+    @app.post("/v1/account/restore")
+    async def account_restore(request: Request):
+        """Sign in on a device. Returns every membership of the account with a token for this device.
+
+        When the device already holds a member of its own (it joined by a link first), send that
+        member's token too: it is merged into the account's membership of the same class, so there
+        are no duplicates. Joining never needed a sign-in; this only brings back what was saved.
+        """
+        _limit(request, "account", client_ip(request, settings.proxy_hops), settings.account_rate_ip)
+        body = await _optional_json(request)
+        device_key, device_label = _device_fields(body)
+        identity = await run_in_threadpool(_verified_identity, request)
+        local_token = (request.headers.get(MEMBER_HEADER) or "").strip()
+        with db.immediate():
+            account = accounts.upsert_account(db, identity["sub"], identity["email"], identity["name"])
+            try:
+                device = accounts.register_device(db, account["id"], device_key, device_label, settings.max_devices)
+            except accounts.DeviceLimit as exc:
+                raise _device_limit_error(exc, device_key) from exc
+            linked_here = None
+            if local_token:
+                held = store.member_by_token(db, local_token)
+                if held is None:
+                    raise AppError(401, "unauthorized", "Invalid member token.")
+                raw = db.execute("SELECT * FROM members WHERE member_token = ?", (local_token,)).fetchone()
+                if raw is not None:
+                    linked_here = accounts.link_member(db, dict(raw), account, device)
+            result = []
+            for item in accounts.memberships(db, account["id"]):
+                token = accounts.device_token_for(db, device["id"], item["class_id"], item["display_name"])
+                result.append({
+                    "class": {
+                        "id": item["class_id"], "name": item["class_name"], "level": item["level"],
+                        "department": item["department"], "session": item["session"],
+                    },
+                    "member": {"displayName": item["display_name"], "role": item["role"], "memberToken": token},
+                })
+        return {
+            "account": {"email": account["email"], "name": account["name"]},
+            "device": accounts.serialize_device(device, device_key),
+            "memberships": result,
+            "linkedClassId": linked_here["class_id"] if linked_here else None,
+        }
+
+    @app.post("/v1/account/link")
+    async def account_link(request: Request):
+        """Tie this device's member to the signed-in account (merging if the account has one in the class)."""
+        if not (request.headers.get(MEMBER_HEADER) or "").strip():
+            raise AppError(401, "unauthorized", "Missing member token.")
+        return await account_restore(request)
+
+    @app.get("/v1/me")
+    def get_me(request: Request):
+        actor = _actor(request)
+        if actor["via"] != "member":
+            raise AppError(403, "member_required", "Join the class to have a personal place in it.")
+        return {"me": _me_payload(actor), "classId": actor["class"]["id"], "canSignIn": _can_sign_in()}
+
+    @app.post("/v1/account/devices/list")
+    async def account_devices(request: Request):
+        """The devices of the signed-in account (needs a fresh sign-in, so a lost phone cannot list them)."""
+        _limit(request, "account", client_ip(request, settings.proxy_hops), settings.account_rate_ip)
+        body = await _optional_json(request)
+        current = body.get("deviceKey") if isinstance(body.get("deviceKey"), str) else None
+        identity = await run_in_threadpool(_verified_identity, request)
+        account = accounts.upsert_account(db, identity["sub"], identity["email"], identity["name"])
+        return {
+            "limit": settings.max_devices,
+            "devices": [accounts.serialize_device(d, current) for d in accounts.devices_for_account(db, account["id"])],
+        }
+
+    @app.delete("/v1/account/devices/{device_id}", status_code=204)
+    async def account_revoke_device(request: Request, device_id: str):
+        """Cut a device off (a lost phone). Needs a fresh sign-in."""
+        _limit(request, "account", client_ip(request, settings.proxy_hops), settings.account_rate_ip)
+        identity = await run_in_threadpool(_verified_identity, request)
+        with db.immediate():
+            account = accounts.upsert_account(db, identity["sub"], identity["email"], identity["name"])
+            if not accounts.revoke_device(db, account["id"], device_id):
+                raise AppError(404, "not_found", "Device not found.")
+        return Response(status_code=204)
+
+    def _own_member(request: Request) -> dict:
+        actor = _actor(request)
+        if actor["via"] != "member":
+            raise AppError(403, "member_required", "Join the class to save progress.")
+        return actor["member"]
+
+    def _progress_ids(kind: str, key: str) -> None:
+        if kind not in accounts.PROGRESS_KINDS:
+            raise AppError(400, "invalid_request", f"kind must be one of: {', '.join(accounts.PROGRESS_KINDS)}.")
+        if not re.fullmatch(r"[A-Za-z0-9_.:-]{1,80}", key):
+            raise AppError(400, "invalid_request", "key must be 1 to 80 letters, digits or _ . : -")
+
+    @app.get("/v1/me/progress")
+    def list_progress(request: Request):
+        member = _own_member(request)
+        return {"progress": accounts.progress_list(db, member["class_id"], member["display_name"])}
+
+    @app.put("/v1/me/progress/{kind}/{key}")
+    async def put_progress(request: Request, kind: str, key: str):
+        member = _own_member(request)
+        _progress_ids(kind, key)
+        body = await _optional_json(request)
+        if "value" not in body:
+            raise AppError(400, "invalid_request", "Send a value.")
+        with db.immediate():
+            entry = accounts.progress_put(db, member["class_id"], member["display_name"], kind, key, body["value"])
+        return {"entry": entry}
+
+    @app.delete("/v1/me/progress/{kind}/{key}", status_code=204)
+    def delete_progress(request: Request, kind: str, key: str):
+        member = _own_member(request)
+        _progress_ids(kind, key)
+        with db.immediate():
+            accounts.progress_delete(db, member["class_id"], member["display_name"], kind, key)
+        return Response(status_code=204)
+
 
     @app.get("/v1/classes/{class_id}")
     def get_class(request: Request, class_id: str):
@@ -626,7 +873,7 @@ def create_app(
         courses = _course_views(cls["id"], counts)
         return {
             "class": _class_payload(cls, include_invite=_can_see_invite(actor)),
-            "me": {"role": actor["role"], "displayName": actor["name"]},
+            "me": _me_payload(actor),
             "courses": courses,
             "subjects": courses,
             "lectures": lectures,
@@ -675,9 +922,29 @@ def create_app(
             target = store.member_by_name(db, class_id, name)
             if target is None:
                 raise AppError(404, "not_found", "Member not found.")
+            if target.get("merged_into"):
+                target = store.member_by_name(db, class_id, target["merged_into"])
+                name = target["display_name"]
             if target["role"] == "owner":
                 raise AppError(400, "invalid_request", "The owner role cannot be changed.")
+            if (
+                accounts.role_needs_account(role) and not target.get("account_id")
+                and settings.auth_enabled and settings.role_signin != "off"
+            ):
+                if settings.role_signin == "on":
+                    raise AppError(
+                        409, "account_required",
+                        f"{name} has to sign in before they can be an {role}. Ask them to tap Save your progress and sign in.",
+                        details={"requiredFor": role},
+                    )
             store.set_member_role(db, class_id, name, role)
+            if (
+                accounts.role_needs_account(role) and not target.get("account_id")
+                and settings.auth_enabled and settings.role_signin == "grace"
+            ):
+                accounts.set_signin_due(db, class_id, name, accounts.due_in(settings.role_grace_days))
+            elif role == "member":
+                accounts.set_signin_due(db, class_id, name, None)
             target = store.member_by_name(db, class_id, name)
         return {"member": store.serialize_member(target)}
 

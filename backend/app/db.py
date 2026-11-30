@@ -21,7 +21,7 @@ from typing import Any, Iterable
 
 log = logging.getLogger("lectio.db")
 
-SCHEMA_VERSION = 8
+SCHEMA_VERSION = 9
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS schema_migrations (
@@ -300,9 +300,56 @@ def _migrate_v8(conn: Any) -> None:
         )
 
 
+def _migrate_v9(conn: Any) -> None:
+    """Optional accounts, devices and member progress.
+
+    A member may be linked to an account (Supabase Auth user). One account holds at most one live
+    membership per class: a second device member for the same class is merged into the first and
+    kept only as a pointer (merged_into). devices counts how many phones an account uses, and
+    device_tokens lists the member tokens a device holds so a lost phone can be cut off.
+    Nothing here changes how joining works: a link still creates a plain member with no sign-in.
+    """
+    _add_column(conn, "members", "account_id", "TEXT")
+    _add_column(conn, "members", "linked_at", "TEXT")
+    _add_column(conn, "members", "merged_into", "TEXT")
+    _add_column(conn, "members", "signin_due_at", "TEXT")
+    conn.execute(
+        "CREATE TABLE IF NOT EXISTS accounts ("
+        "id TEXT PRIMARY KEY, auth_user_id TEXT NOT NULL UNIQUE, email TEXT, name TEXT, "
+        "created_at TEXT NOT NULL, last_login_at TEXT NOT NULL)"
+    )
+    conn.execute(
+        "CREATE TABLE IF NOT EXISTS devices ("
+        "id TEXT PRIMARY KEY, account_id TEXT NOT NULL, device_key TEXT NOT NULL, label TEXT, "
+        "created_at TEXT NOT NULL, last_seen_at TEXT NOT NULL, revoked_at TEXT, "
+        "UNIQUE (account_id, device_key), "
+        "FOREIGN KEY (account_id) REFERENCES accounts(id) ON DELETE CASCADE)"
+    )
+    conn.execute(
+        "CREATE TABLE IF NOT EXISTS device_tokens ("
+        "token TEXT PRIMARY KEY, device_id TEXT NOT NULL, class_id TEXT NOT NULL, "
+        "display_name TEXT NOT NULL, created_at TEXT NOT NULL, "
+        "FOREIGN KEY (device_id) REFERENCES devices(id) ON DELETE CASCADE, "
+        "FOREIGN KEY (class_id) REFERENCES classes(id) ON DELETE CASCADE)"
+    )
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_device_tokens_device ON device_tokens(device_id)")
+    conn.execute(
+        "CREATE TABLE IF NOT EXISTS member_progress ("
+        "class_id TEXT NOT NULL, display_name TEXT NOT NULL, kind TEXT NOT NULL, item_key TEXT NOT NULL, "
+        "value_json TEXT NOT NULL, updated_at TEXT NOT NULL, "
+        "PRIMARY KEY (class_id, display_name, kind, item_key), "
+        "FOREIGN KEY (class_id, display_name) REFERENCES members(class_id, display_name) ON DELETE CASCADE)"
+    )
+    conn.execute(
+        "CREATE UNIQUE INDEX IF NOT EXISTS idx_members_account_class ON members(account_id, class_id) "
+        "WHERE account_id IS NOT NULL AND merged_into IS NULL"
+    )
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_members_account ON members(account_id)")
+
+
 MIGRATIONS = [
     (2, _migrate_v2), (3, _migrate_v3), (4, _migrate_v4), (5, _migrate_v5), (6, _migrate_v6), (7, _migrate_v7),
-    (8, _migrate_v8),
+    (8, _migrate_v8), (9, _migrate_v9),
 ]
 
 

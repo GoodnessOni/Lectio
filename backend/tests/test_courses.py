@@ -234,7 +234,7 @@ def test_the_course_migration_gives_every_class_a_first_course(open_engine):
         db.execute(
             "INSERT INTO lectures(id, class_id, title, lecture_date, status, revision, created_at, updated_at, subject_id) "
             "VALUES (?,?,?,?,?,?,?,?,?)", (lecture_id, class_id, "t", "2026-11-03", "draft", 0, "2026-11-03T00:00:00Z", "2026-11-03T00:00:00Z", subject))
-    db.execute("DELETE FROM schema_migrations WHERE version = ?", (SCHEMA_VERSION,))
+    db.execute("DELETE FROM schema_migrations WHERE version >= ?", (8,))
     db.close()
     again = open_engine()
     try:

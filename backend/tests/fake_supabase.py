@@ -16,9 +16,24 @@ class FakeSupabaseStorage:
         self.objects: dict[tuple[str, str], tuple[bytes, str]] = {}
         self.requests: list[tuple[str, str]] = []
         self.fail_with: int | None = None
+        self.users: dict[str, dict] = {}
+        self.auth_calls = 0
         self.transport = httpx.MockTransport(self._handle)
 
     # -- helpers for tests --
+    def sign_in(self, sub: str, email: str | None = None, provider: str = "google", name: str | None = None) -> str:
+        """A sign-in the fake Auth service will accept. Returns the access token to send as a bearer."""
+        token = f"jwt-{sub}-{len(self.users)}"
+        self.users[token] = {
+            "id": sub, "email": email or f"{sub}@example.com",
+            "app_metadata": {"provider": provider},
+            "user_metadata": {"full_name": name or sub.title()},
+        }
+        return token
+
+    def expire(self, token: str) -> None:
+        self.users.pop(token, None)
+
     def names(self, bucket: str = "lectio-media") -> list[str]:
         return sorted(name for (b, name) in self.objects if b == bucket)
 
@@ -32,6 +47,10 @@ class FakeSupabaseStorage:
             return self._reply(self.fail_with, {"message": "forced failure"})
         if request.headers.get("authorization") != f"Bearer {self.key}" or request.headers.get("apikey") != self.key:
             return self._reply(401, {"message": "bad key"})
+        if path == "/auth/v1/user":
+            self.auth_calls += 1
+            user = self.users.get(request.headers.get("authorization", "")[len("Bearer "):])
+            return self._reply(200, user) if user else self._reply(401, {"message": "invalid JWT"})
         assert path.startswith("/storage/v1/"), path
         rest = path[len("/storage/v1/"):]
         if rest == "bucket" and request.method == "POST":

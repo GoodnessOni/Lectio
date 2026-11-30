@@ -47,6 +47,24 @@ def _role_env(name: str, default: str) -> str:
     return value
 
 
+def _bool_env(name: str, default: bool = False) -> bool:
+    raw = (os.environ.get(name) or "").strip().lower()
+    if raw == "":
+        return default
+    if raw in {"1", "true", "yes", "on"}:
+        return True
+    if raw in {"0", "false", "no", "off"}:
+        return False
+    raise RuntimeError(f"{name} must be 1 or 0")
+
+
+def _choice_env(name: str, default: str, allowed: set[str]) -> str:
+    value = (os.environ.get(name) or default).strip().lower()
+    if value not in allowed:
+        raise RuntimeError(f"{name} must be one of: {', '.join(sorted(allowed))}")
+    return value
+
+
 def _origins(raw: str) -> tuple[str, ...]:
     items = []
     for part in raw.split(","):
@@ -91,6 +109,26 @@ class Settings:
     supabase_bucket: str = "lectio-media"
     # Supabase Free refuses objects above 50 MB, so a larger file is stored as several parts.
     storage_part_bytes: int = 40 * 1024 * 1024
+    # Optional sign-in with Google through Supabase Auth. Off until LECTIO_AUTH_GOOGLE=1 and the
+    # Google provider is switched on in the Supabase dashboard. Joining a class never needs it.
+    auth_google: bool = False
+    # What happens to owners and editors who have not signed in: off (nothing), grace (they keep
+    # the role for role_grace_days, then act as members until they sign in) or on (members at once).
+    role_signin: str = "grace"
+    role_grace_days: int = 30
+    # Most devices one account can hold at the same time.
+    max_devices: int = 3
+    # Abuse limits. A campus often shares one public address, so the per address limit is generous.
+    join_rate_ip: int = 40
+    join_rate_class: int = 120
+    account_rate_ip: int = 30
+    rate_window_sec: int = 600
+    # Number of trusted proxies in front of the service (Render adds one).
+    proxy_hops: int = 1
+
+    @property
+    def auth_enabled(self) -> bool:
+        return bool(self.auth_google and self.supabase_url and self.supabase_service_key)
 
     @property
     def db_path(self) -> Path:
@@ -189,4 +227,13 @@ def load_settings(data_dir: Path | None = None) -> Settings:
         supabase_service_key=supabase_key,
         supabase_bucket=bucket,
         storage_part_bytes=_int_env("LECTIO_STORAGE_PART_BYTES", 40 * 1024 * 1024),
+        auth_google=_bool_env("LECTIO_AUTH_GOOGLE", False),
+        role_signin=_choice_env("LECTIO_ROLE_SIGNIN", "grace", {"off", "grace", "on"}),
+        role_grace_days=max(0, _int_env("LECTIO_ROLE_GRACE_DAYS", 30)),
+        max_devices=max(1, _int_env("LECTIO_MAX_DEVICES", 3)),
+        join_rate_ip=max(1, _int_env("LECTIO_JOIN_RATE_IP", 40)),
+        join_rate_class=max(1, _int_env("LECTIO_JOIN_RATE_CLASS", 120)),
+        account_rate_ip=max(1, _int_env("LECTIO_ACCOUNT_RATE_IP", 30)),
+        rate_window_sec=max(1, _int_env("LECTIO_RATE_WINDOW_SEC", 600)),
+        proxy_hops=max(0, _int_env("LECTIO_PROXY_HOPS", 1)),
     )
