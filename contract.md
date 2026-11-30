@@ -18,7 +18,7 @@ Full-length lectures are supported. There is no per-recording duration cap by de
 
 - At most 3 recordings per lecture.
 - At most 150 MB per audio file (`LECTIO_MAX_UPLOAD_BYTES`). Browser Opus at 32 kbps is about 14 MB per hour, so a 150 MB file holds many hours. A 128 kbps MP3 holds about 2.6 hours.
-- At most 20 MB per photo (`LECTIO_MAX_PHOTO_BYTES`). A photo timestamp can be any number of seconds from 0.
+- At most 20 MB per photo (`LECTIO_MAX_PHOTO_BYTES`). A typed photo time can be any number of seconds from 0.
 - Files over about 20 MB should be sent with the chunked, resumable upload below. A single multipart request still works, but hosts and proxies in front of the API may reject very large single requests.
 - Accepted audio: `audio/mp4` (.m4a, .mp4), `audio/mpeg` (.mp3), `audio/wav` (.wav), `audio/webm` (.webm), `audio/ogg` (.ogg, .oga). Reject other types clearly.
 - Photos: `image/jpeg`, `image/png`, `image/webp`.
@@ -112,7 +112,17 @@ Transcript segment: `{ "id": "seg_001", "startSec": 0.0, "endSec": 14.2, "text":
 
 `notes`: `{ "sections": [ ... ], "unsupportedClaims": [] }`. Section: `{ "id", "heading", "kind", "body", "steps": ["..."], "sourceSegmentIds": ["seg_001"] }`. `kind`: `definition` | `worked_steps` | `key_point`. `steps` is required for `worked_steps`, omitted otherwise. Every section must include at least one `sourceSegmentIds` entry that exists in the transcript.
 
-Photo: `{ "id", "fileName", "mimeType", "timestampSec", "caption", "imageAssetId", "imageUrl" }`. The student sets `timestampSec` on upload. This version does not auto-detect board times. `imageUrl` is `/v1/media/{imageAssetId}`.
+Photo: `{ "id", "fileName", "mimeType", "timestampSec", "placement", "placedBy", "unplacedReason", "matchedSegmentId", "relatedNoteId", "relatedNoteHeading", "capturedAt", "uploadedBy", "caption", "imageAssetId", "imageUrl" }`. `imageUrl` is `/v1/media/{imageAssetId}`.
+
+Placement. `placement` is `manual`, `matched` or `unplaced`, and is worked out each time the lesson is read:
+
+- `manual`: a person typed the moment (`timestampSec`). This always wins. `placedBy` is `person`.
+- `matched`: the photo has a capture time and the recording has a start time (`recording.startedAt`), and the photo was taken between 60 seconds before the start and 60 seconds after the end. `timestampSec` is the offset into the recording, clamped to its length. `placedBy` is `exif` (the time stored in the JPEG, which is preferred) or `device` (the file's own time sent by the browser). The reference recording is the published one, else the selected one, else the first with a start time. When the selection changes, photos are matched again.
+- `unplaced`: `timestampSec` is `null` and `unplacedReason` says why: `no_time` (nothing known about when it was taken), `no_recording_start` (no recording with a start time) or `outside_recording` (taken outside the lecture). Lectio does not guess. Someone sets the moment by hand.
+
+`matchedSegmentId` is the transcript segment at that moment, and `relatedNoteId` and `relatedNoteHeading` name the note whose sources are nearest (within two minutes), when a transcript and notes exist. Lectio does not read the picture itself. Reading board photos with AI is planned.
+
+`capturedAt` is the capture time in UTC, or `null`. `uploadedBy` is the display name of whoever added it. Photos are returned placed first, in time order, then unplaced.
 
 Question: `{ "id", "prompt", "choices": [{ "id", "text" }], "answerId", "explanation", "sourceSegmentIds" }`. Feedback uses these fields only.
 
@@ -216,7 +226,7 @@ Response `200`: `{ "lecture": { ...full Lecture } }`. Use this to render compare
 
 `POST /v1/lectures/{lectureId}/recordings` (multipart)
 
-Fields: `file` (required), `uploadedBy` (required display name).
+Fields: `file` (required), `uploadedBy` (required display name), `startedAt` (optional ISO 8601 moment the recording began, used to place board photos; the web recorder sends it).
 
 Response `201`: `{ "recording": { ...Recording, quality null, selected false, selectionReason null } }`
 
@@ -227,16 +237,22 @@ Reject oversize, over-duration (only when a duration cap is configured), wrong t
 1. `POST /v1/lectures/{lectureId}/uploads` with JSON `{ "uploadedBy": "Name", "fileName": "lecture.m4a", "sizeBytes": 52428800 }`. Response `201`: `{ "upload": { "id", "lectureId", "fileName", "sizeBytes", "receivedBytes": 0, "chunkBytes": 8388608 } }`. Rejects with `file_too_large` when `sizeBytes` is over the cap, `recording_limit`, `lecture_processing`, or `409` `too_many_uploads`.
 2. `PUT /v1/uploads/{uploadId}?offset=N` with the raw bytes as the body (`Content-Type: application/octet-stream`). `offset` must equal `receivedBytes`. A chunk is at most `chunkBytes`. Response `200`: `{ "upload": { ... } }`. A wrong offset returns `409` `upload_offset_mismatch` with `error.details.receivedBytes`. A failed or oversize chunk is rolled back, so `receivedBytes` stays exact.
 3. `GET /v1/uploads/{uploadId}` returns the same `upload` object. Use it to resume after a dropped connection: read `receivedBytes`, then continue from that offset.
-4. `POST /v1/uploads/{uploadId}/complete` checks that every byte arrived (`409` `upload_incomplete` otherwise), then validates the file exactly like the single-request route and returns `201` `{ "recording": { ... } }`. If validation fails, the session is deleted and the client starts a new upload.
+4. `POST /v1/uploads/{uploadId}/complete` takes an optional JSON body `{ "startedAt": "2026-11-29T09:00:00Z" }`, then checks that every byte arrived (`409` `upload_incomplete` otherwise), then validates the file exactly like the single-request route and returns `201` `{ "recording": { ... } }`. If validation fails, the session is deleted and the client starts a new upload.
 5. `DELETE /v1/uploads/{uploadId}` cancels. Unfinished sessions expire after 24 hours (`LECTIO_UPLOAD_SESSION_TTL_SEC`). Sessions are scoped to the class token that made them.
 
 Unfinished sessions live on the server's disk, which is temporary on free hosting, so a restart can lose them. The client then gets `404` and starts again.
 
 `POST /v1/lectures/{lectureId}/photos` (multipart)
 
-Fields: `file`, `timestampSec` (required number, 0 or more, no upper limit), `caption` (optional).
+Fields: `file`, `timestampSec` (optional number, 0 or more, no upper limit; when sent the photo is `manual`), `caption` (optional), `capturedAt` (optional ISO 8601 time the file was made, from the device), `tzOffsetMinutes` (optional, the device's offset from UTC in minutes, used to read an EXIF time that has no offset of its own). With no `timestampSec`, the photo is placed from its capture time, or left `unplaced`. JPEGs are read for their EXIF capture time. Photos from messaging apps usually have no EXIF and a download time, and so come back `unplaced` or `outside_recording`.
 
 Response `201`: `{ "photo": { ...Photo } }`. Same `409` if processing.
+
+`PATCH /v1/photos/{photoId}` (the person who added the photo, an editor or the owner)
+
+Request: `{ "timestampSec": 125.5, "caption": "Carnot cycle" }`. Either field alone is fine. `timestampSec: null` sends the photo back to automatic placement. Response `200`: `{ "photo": { ...Photo } }`. `403` `forbidden` for anyone else, `404` for another class's photo. Allowed while a lesson is processing, because photo times do not feed the notes.
+
+`DELETE /v1/photos/{photoId}` (same people) removes the photo and its file. Response `204`.
 
 `POST /v1/lectures/{lectureId}/process`
 
@@ -351,9 +367,10 @@ Current target for offline use: extract the zip and open `index.html` in a lapto
 
 1. Landing. Use the two-sentence product intro above. Buttons: Create class, Join class. Join accepts a pasted token or a `#token=` fragment link.
 2. Class workspace. Class name, subjects with their lessons and status, Create lesson, Add subject (editor), People and roles (editor, owner), Copy invite link (editor, owner; the link uses a `#token=` fragment). Members see a plain note that only editors publish. Empty state: "No lessons yet. Create one and upload a recording."
-3. Lecture capture, upload, and compare. Before any record or upload, a required checkbox: "I have permission from the lecturer and anyone clearly recorded to use this audio and these photos for this class demo." Leave Record and Upload disabled until it is checked. This is a UI consent step, not legal clearance. We do not claim it is. Offer Record and Upload. Record must be started by a user click. It needs a secure context (HTTPS or localhost) and microphone permission. Use `MediaRecorder` with a MIME type the browser actually reports as supported, preferring `audio/mp4` when `MediaRecorder.isTypeSupported` says so, otherwise `audio/webm` or `audio/ogg`. If Record is not available (no API, no permission, insecure page, or no supported MIME), hide or disable it and say to use Upload instead. Check size and duration before send. Upload up to 3 recordings and optional board photos (each photo needs a timestamp in seconds or mm:ss). Start Process. Poll `GET .../job` and stop only when `job.status` is `succeeded` or `failed`. Refresh `GET .../lectures/{id}` to show `job.stage`, quality cards, flags, and the short reason. Highlight the published pick, and show a pending pick separately if `pendingRecordingId` is set. A student may choose another recording and confirm Reprocess (`{ "recordingId" }`). If flags include `possibly_incomplete` or `suspect`, warn them to listen first. Disable upload, record, and reprocess while `job.status` is `queued` or `running`.
+3. Lecture capture, upload, and compare. Before any record or upload, a required checkbox: "I have permission from the lecturer and anyone clearly recorded to use this audio and these photos for this class demo." Leave Record and Upload disabled until it is checked. This is a UI consent step, not legal clearance. We do not claim it is. Offer Record and Upload. Record must be started by a user click. It needs a secure context (HTTPS or localhost) and microphone permission. Use `MediaRecorder` with a MIME type the browser actually reports as supported, preferring `audio/mp4` when `MediaRecorder.isTypeSupported` says so, otherwise `audio/webm` or `audio/ogg`. If Record is not available (no API, no permission, insecure page, or no supported MIME), hide or disable it and say to use Upload instead. Check size and duration before send. Upload up to 3 recordings and optional board photos. Each photo can be placed by a typed moment (seconds, mm:ss or h:mm:ss) or, when that is left empty, from the time it was taken. Several photos can be chosen at once. Start Process. Poll `GET .../job` and stop only when `job.status` is `succeeded` or `failed`. Refresh `GET .../lectures/{id}` to show `job.stage`, quality cards, flags, and the short reason. Highlight the published pick, and show a pending pick separately if `pendingRecordingId` is set. A student may choose another recording and confirm Reprocess (`{ "recordingId" }`). If flags include `possibly_incomplete` or `suspect`, warn them to listen first. Disable upload, record, and reprocess while `job.status` is `queued` or `running`.
 4. Notes and quiz. Play published selected audio (toggle original and cleaned when both exist) using blob object URLs from `GET /v1/media/{assetId}`. Revoke those URLs when leaving the screen. Each note section has a source control. Tapping it seeks the audio and highlights the segment text. Photos appear near their timestamp and are tappable to jump there (also via blob URLs). Quiz: choose an answer, then show precomputed correct or incorrect feedback and the explanation. A source control jumps to the segment. Do not fetch new AI text here. If a reprocess is running or has failed, keep showing the published revision and say so clearly.
 4b. Review (editors and owner). After Process, the editor opens the review before anything is published. It shows the transcript with unclear passages marked and the reason, the draft notes with their sources, and the practice questions. The editor can play a passage, keep or remove a marker, add a marker with a note, then Publish. If markers remain, the button reads "Publish anyway with N unclear passages" and says what that means. Discard leaves the published notes as they were. Members see the last published notes, with unclear passages marked, and a plain line while an editor is reviewing.
+4d. Board photos on the timeline. A placed photo appears in the lecture timeline at its moment, with the caption, how it was placed ("placed from when it was taken" or "placed by you") and its related note. The timeline then shows a section "Photos not placed yet" with the reason and a control to set the moment as mm:ss. The person who added a photo and every editor can set the moment, return it to automatic placement, edit the caption or remove it. The recorder sends `startedAt` so that photos taken during the lecture can be matched.
 4c. Flags and updates. Every note has "Flag this note" (reason and optional details). The member sees the state of their own flags, including "replaced by a newer version". Editors and the owner see a panel of open flags at the top of the notes, with a count beside each flagged note, and close each with "the note is correct" or "I will process this lesson again", with an optional reply. While a lesson is open the app checks `GET /v1/lectures/{id}/version` about once a minute and when the tab regains focus or the device comes back online. When a newer revision exists it shows a banner with "Load the new version" and announces it to screen readers. It never replaces what is on screen without the reader choosing to.
 5. Offline download. Enable the button when `export.available` is true. Fetch the zip with the invite-token header and save the blob. Tell the student to extract the zip and open `index.html` in a laptop browser. Do not promise phone opening until that is tested.
 
@@ -379,6 +396,7 @@ Also mock locally (not API): `draft` with one unranked recording; `processing` a
 
 ## Changelog
 
+- 2026-11-29: Board photo matching. Photos can be placed from their EXIF or device capture time against `recording.startedAt`, with `placement`, `placedBy`, `unplacedReason`, `matchedSegmentId`, `relatedNoteId`, `relatedNoteHeading`, `capturedAt`, `uploadedBy` on the photo. `timestampSec` on upload is now optional, `capturedAt` and `tzOffsetMinutes` added, `startedAt` on recordings and on chunked-upload completion. `PATCH` and `DELETE /v1/photos/{photoId}`. The offline reader shows photos inline at their moment and lists unplaced ones. Schema version 5.
 - 2026-11-28: Note flags and newer-version notice. `POST/GET /v1/lectures/{id}/flags`, `POST .../flags/{flagId}/resolve`, `lecture.flags`, public `GET /v1/lectures/{id}/version`, `lecture.pack` in the offline manifest, version check in the offline reader, unclear-audio markers shown in the reader. Errors `not_published`, `note_not_found`, `already_flagged`, `too_many_flags`, `already_resolved`. Schema version 4.
 - 2026-11-28: Editor review before publish. `review` option on Process and Reprocess, held draft, `GET/PUT/POST/DELETE` review routes, unclear-audio markers (automatic and editor-made), publish or publish anyway, `publishedAt`, `publishedBy`, `markers` and `review` on the lecture, optional `confidence` and `noSpeechProb` on transcript segments, job stage `review`. A failed review never changes the published pack. Without `review`, Process and Reprocess publish at once as before.
 - 2026-11-28: Class > Subject > Lesson, and roles. Added `owner`, `editor` and `member`, personal member tokens (`X-Member-Token`), `subjects`, `GET/PUT .../members`, `POST .../subjects`, `viewer` on the lecture, and `403 forbidden` and `409 name_taken`. Only editors and the owner publish (Process, Reprocess). Existing classes migrate in place with no lost lectures. The invitation alone now means an unnamed member (configurable with `LECTIO_LEGACY_INVITE_ROLE`).

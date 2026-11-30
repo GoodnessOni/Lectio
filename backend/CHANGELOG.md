@@ -1,5 +1,16 @@
 # Lectio backend changelog
 
+## 2026-11-29 (Africa/Lagos) - board photo matching
+
+- A board photo is placed on the lecture timeline from a typed moment, or from the time it was taken compared with when the recording began. A photo that cannot be matched is left unplaced with a reason. Nothing is guessed.
+- JPEG capture time is read from EXIF (with its own UTC offset, or the browser's offset). The browser's file time is the fallback.
+- `startedAt` on recordings (single upload and chunked-upload completion). Photos are matched again when the published recording changes.
+- Photos carry `placement`, `placedBy`, `unplacedReason`, `matchedSegmentId`, `relatedNoteId`, `relatedNoteHeading`, `capturedAt` and `uploadedBy`.
+- `timestampSec` on photo upload is optional. `PATCH` and `DELETE /v1/photos/{id}` for the person who added a photo and for editors.
+- The offline reader shows photos inline in the transcript at their moment and lists unplaced photos separately.
+- Schema version 5: `recordings.started_at` and four photo columns. Existing photos keep their typed times.
+- New tests in `tests/test_photos.py`.
+
 ## 2026-11-28 (Africa/Lagos) - note flags and newer-version notice
 
 - Members flag a published note (`POST /v1/lectures/{id}/flags`). Editors and the owner list flags and close them with `kept` or `will_reprocess`. Publishing a new revision closes every open flag with outcome `replaced`.
