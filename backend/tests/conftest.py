@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import os
 import sys
 from pathlib import Path
 
@@ -16,8 +17,49 @@ from tests.audio_gen import transcode, write_jpeg, write_png, write_wav
 from tests.fakes import ScriptedProvider
 
 
+# The whole suite can run against PostgreSQL by setting LECTIO_TEST_BACKEND=postgres. It uses
+# LECTIO_TEST_DATABASE_URL when given, otherwise a throwaway local server from pixeltable-pgserver.
+# Each test gets its own schema, so tests stay independent.
+POSTGRES_MODE = os.environ.get("LECTIO_TEST_BACKEND", "").lower() == "postgres"
+
+
+@pytest.fixture(scope="session")
+def _pg_base_url(tmp_path_factory):
+    if not POSTGRES_MODE:
+        yield None
+        return
+    url = os.environ.get("LECTIO_TEST_DATABASE_URL")
+    if url:
+        yield url
+        return
+    import pixeltable_pgserver
+
+    server = pixeltable_pgserver.get_server(tmp_path_factory.mktemp("pg"), cleanup_mode="stop")
+    yield server.get_uri()
+    server.cleanup()
+
+
 @pytest.fixture
-def tmp_settings(tmp_path, monkeypatch):
+def pg_url(_pg_base_url):
+    """A connection string whose search_path is a fresh schema, or None in SQLite mode."""
+    if _pg_base_url is None:
+        yield None
+        return
+    import psycopg
+    from urllib.parse import quote
+    from app.ids import new_id
+
+    schema = new_id("t").lower()
+    with psycopg.connect(_pg_base_url, autocommit=True) as conn:
+        conn.execute(f'CREATE SCHEMA "{schema}"')
+    joiner = "&" if "?" in _pg_base_url else "?"
+    yield f"{_pg_base_url}{joiner}options={quote('-csearch_path=' + schema)}"
+    with psycopg.connect(_pg_base_url, autocommit=True) as conn:
+        conn.execute(f'DROP SCHEMA "{schema}" CASCADE')
+
+
+@pytest.fixture
+def tmp_settings(tmp_path, monkeypatch, pg_url):
     data_dir = tmp_path / "data"
     reader_dir = tmp_path / "offline-reader"
     # Do not inherit a real key if one is later present in the environment.
@@ -28,6 +70,9 @@ def tmp_settings(tmp_path, monkeypatch):
     # The older tests send only the class invitation and expect it to publish. Role tests use
     # the strict_client fixture, which keeps the production default (member).
     monkeypatch.setenv("LECTIO_LEGACY_INVITE_ROLE", "owner")
+    monkeypatch.delenv("DATABASE_URL", raising=False)
+    if pg_url:
+        monkeypatch.setenv("DATABASE_URL", pg_url)
     settings = load_settings(data_dir=data_dir)
     # Frozen dataclass: load_settings already used env for reader dir.
     return settings
@@ -120,3 +165,16 @@ def upload_recording(client, token: str, lecture_id: str, path: Path, uploaded_b
             data={"uploadedBy": uploaded_by},
         )
     return response
+
+
+def pytest_configure(config):
+    config.addinivalue_line("markers", "sqlite_only: builds an old SQLite file by hand, so it is skipped in Postgres mode")
+
+
+def pytest_collection_modifyitems(config, items):
+    if not POSTGRES_MODE:
+        return
+    skip = pytest.mark.skip(reason="needs a hand built SQLite file")
+    for item in items:
+        if "sqlite_only" in item.keywords:
+            item.add_marker(skip)

@@ -1,5 +1,7 @@
 """Replacing or cancelling the class invitation: the old link stops, members stay in."""
 
+import pytest
+
 from tests.conftest import create_class_full, join, member_headers
 from tests.test_roles import _lesson, _setup
 
@@ -112,6 +114,7 @@ def test_another_class_cannot_touch_this_invitation(strict_client):
     assert join(client, one["class"]["inviteToken"], "Still fine").status_code == 200
 
 
+@pytest.mark.sqlite_only
 def test_existing_classes_stay_open_after_the_migration(strict_client):
     client = strict_client
     created = create_class_full(client, "Owner")

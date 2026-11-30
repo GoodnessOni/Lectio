@@ -265,6 +265,7 @@ def test_deleting_a_lesson_removes_its_photos(lesson, tmp_path):
     assert client.get(photo["imageUrl"], headers=team["member"]).status_code == 404
 
 
+@pytest.mark.sqlite_only
 def test_schema_v5_keeps_existing_photos_as_typed_times(lesson):
     client, team, lec, _ = lesson
     db = client.app.state.db

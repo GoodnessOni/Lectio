@@ -185,6 +185,7 @@ def test_deleting_a_lesson_removes_its_graphs_and_sounds(lesson):
     assert client.delete(f"/v1/graphs/{graph['id']}", headers=team["owner"]).status_code == 404
 
 
+@pytest.mark.sqlite_only
 def test_schema_v7_adds_graphs_and_keeps_older_lectures_working(lesson):
     client, team, lec, _ = lesson
     db = client.app.state.db

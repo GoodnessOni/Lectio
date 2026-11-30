@@ -1,12 +1,25 @@
-"""SQLite persistence with a schema version table and a process write lock."""
+"""Persistence with a schema version table and a process write lock.
+
+Two engines share one small interface (execute, executemany, immediate, migrate):
+
+* SQLite (the default), a single file under the data directory.
+* PostgreSQL, selected by DATABASE_URL (for example a Supabase project).
+
+The SQL in store.py is written once, in the subset both engines understand, with ? as the
+placeholder. The Postgres engine rewrites ? to %s and a few type names before sending a statement.
+"""
 
 from __future__ import annotations
 
 import json
+import logging
+import re
 import sqlite3
 import threading
 from pathlib import Path
 from typing import Any, Iterable
+
+log = logging.getLogger("lectio.db")
 
 SCHEMA_VERSION = 7
 
@@ -116,11 +129,23 @@ CREATE INDEX IF NOT EXISTS idx_assets_class ON assets(class_id);
 """
 
 
-def _columns(conn: sqlite3.Connection, table: str) -> set[str]:
+def _dialect(conn: Any) -> str:
+    """A raw sqlite3 connection has no dialect attribute, so it means sqlite."""
+    return getattr(conn, "dialect", "sqlite")
+
+
+def _columns(conn: Any, table: str) -> set[str]:
+    if _dialect(conn) == "postgres":
+        rows = conn.execute(
+            "SELECT column_name AS name FROM information_schema.columns "
+            "WHERE table_schema = current_schema() AND table_name = ?",
+            (table,),
+        ).fetchall()
+        return {row["name"] for row in rows}
     return {row["name"] for row in conn.execute(f"PRAGMA table_info({table})").fetchall()}
 
 
-def _add_column(conn: sqlite3.Connection, table: str, column: str, ddl: str) -> None:
+def _add_column(conn: Any, table: str, column: str, ddl: str) -> None:
     if column not in _columns(conn, table):
         conn.execute(f"ALTER TABLE {table} ADD COLUMN {column} {ddl}")
 
@@ -236,9 +261,105 @@ def _migrate_v7(conn: sqlite3.Connection) -> None:
     conn.execute("CREATE INDEX IF NOT EXISTS idx_graphs_lecture ON graphs(lecture_id)")
 
 
+
 MIGRATIONS = [
     (2, _migrate_v2), (3, _migrate_v3), (4, _migrate_v4), (5, _migrate_v5), (6, _migrate_v6), (7, _migrate_v7),
 ]
+
+
+class QueryResult:
+    """Snapshot of rows taken while the connection lock was held."""
+
+    def __init__(self, rows: list[Any]):
+        self._rows = list(rows)
+
+    def fetchone(self) -> Any | None:
+        return self._rows[0] if self._rows else None
+
+    def fetchall(self) -> list[Any]:
+        return list(self._rows)
+
+
+class _BaseDatabase:
+    """Shared behaviour. An engine supplies _run, _begin, _commit, _rollback and _apply_schema."""
+
+    dialect = "sqlite"
+
+    def __init__(self) -> None:
+        self.write_lock = threading.RLock()
+
+    # -- engine hooks --
+    def _run(self, sql: str, params: tuple) -> list[Any]:
+        raise NotImplementedError
+
+    def _run_many(self, sql: str, seq: list[tuple]) -> None:
+        raise NotImplementedError
+
+    def _begin(self) -> None:
+        raise NotImplementedError
+
+    def _commit(self) -> None:
+        raise NotImplementedError
+
+    def _rollback(self) -> None:
+        raise NotImplementedError
+
+    def _apply_schema(self) -> None:
+        raise NotImplementedError
+
+    def close(self) -> None:
+        raise NotImplementedError
+
+    # -- shared --
+    def migrate(self) -> None:
+        """Create the base schema, then apply each numbered step above the stored version."""
+        from .ids import utc_now
+
+        with self.write_lock:
+            self._apply_schema()
+            row = self.execute("SELECT version FROM schema_migrations ORDER BY version DESC LIMIT 1").fetchone()
+            current = row["version"] if row else 0
+            if row is None:
+                self.execute("INSERT INTO schema_migrations(version, applied_at) VALUES (?, ?)", (1, utc_now()))
+                current = 1
+            for version, step in MIGRATIONS:
+                if current >= version:
+                    continue
+                self._begin()
+                try:
+                    step(self._migration_conn())
+                    self.execute(
+                        "INSERT INTO schema_migrations(version, applied_at) VALUES (?, ?)", (version, utc_now())
+                    )
+                    self._commit()
+                except BaseException:
+                    self._rollback()
+                    raise
+                current = version
+
+    def _migration_conn(self) -> Any:
+        return self
+
+    def execute(self, sql: str, params: Iterable[Any] = ()) -> "QueryResult":
+        # Fetch immediately so no cursor is used after the connection lock is released.
+        with self.write_lock:
+            return QueryResult(self._run(sql, tuple(params)))
+
+    def executemany(self, sql: str, seq: Iterable[Iterable[Any]]) -> "QueryResult":
+        with self.write_lock:
+            self._run_many(sql, [tuple(item) for item in seq])
+            return QueryResult([])
+
+    def commit(self) -> None:
+        # Autocommit mode: kept for compatibility. Critical sections use COMMIT.
+        with self.write_lock:
+            try:
+                self._commit()
+            except Exception:
+                pass
+
+    def immediate(self):
+        return ImmediateTx(self)
 
 
 def _connect(path: Path) -> sqlite3.Connection:
@@ -252,23 +373,14 @@ def _connect(path: Path) -> sqlite3.Connection:
     return conn
 
 
-class QueryResult:
-    """Snapshot of rows taken while the connection lock was held."""
+class Database(_BaseDatabase):
+    """SQLite engine."""
 
-    def __init__(self, rows: list[sqlite3.Row]):
-        self._rows = list(rows)
+    dialect = "sqlite"
 
-    def fetchone(self) -> sqlite3.Row | None:
-        return self._rows[0] if self._rows else None
-
-    def fetchall(self) -> list[sqlite3.Row]:
-        return list(self._rows)
-
-
-class Database:
     def __init__(self, path: Path):
+        super().__init__()
         self.path = path
-        self.write_lock = threading.RLock()
         self._conn = _connect(path)
         self.migrate()
 
@@ -276,80 +388,188 @@ class Database:
         with self.write_lock:
             self._conn.close()
 
-    def migrate(self) -> None:
-        """Create the base schema, then apply each numbered step above the stored version."""
-        from .ids import utc_now
+    def _run(self, sql: str, params: tuple) -> list[Any]:
+        cur = self._conn.execute(sql, params)
+        return cur.fetchall() if cur.description is not None else []
 
+    def _run_many(self, sql: str, seq: list[tuple]) -> None:
+        self._conn.executemany(sql, seq)
+
+    def _begin(self) -> None:
+        self._conn.execute("BEGIN IMMEDIATE")
+
+    def _commit(self) -> None:
+        self._conn.execute("COMMIT")
+
+    def _rollback(self) -> None:
+        self._conn.execute("ROLLBACK")
+
+    def _apply_schema(self) -> None:
+        self._conn.executescript(SCHEMA)
+
+    def _migration_conn(self) -> Any:
+        # Steps see a plain sqlite3 connection, as they always have.
+        return self._conn
+
+
+# ---------------------------------------------------------------- PostgreSQL
+
+_PG_ROWID_TABLES = re.compile(r"CREATE TABLE IF NOT EXISTS (members|subjects|flags|courses) \(")
+_PG_REAL = re.compile(r"\bREAL\b")
+
+
+def pg_sql(sql: str, with_params: bool = True) -> str:
+    """Rewrite one SQLite flavoured statement for PostgreSQL.
+
+    ? becomes %s, REAL becomes DOUBLE PRECISION, and the few tables that are listed in insertion
+    order (members, subjects, flags, courses) get a rowid column so ORDER BY ... rowid still works.
+    """
+    # A literal percent sign only needs doubling when psycopg will run placeholder substitution.
+    out = sql.replace("%", "%%").replace("?", "%s") if with_params else sql
+    if out.lstrip().upper().startswith(("CREATE", "ALTER")):
+        out = _PG_REAL.sub("DOUBLE PRECISION", out)
+        out = _PG_ROWID_TABLES.sub(
+            lambda m: f"CREATE TABLE IF NOT EXISTS {m.group(1)} (rowid BIGINT GENERATED BY DEFAULT AS IDENTITY, ",
+            out,
+        )
+    return out
+
+
+# One lock number for every write transaction, so check-then-insert sections cannot interleave.
+_PG_WRITE_LOCK_ID = 7_340_201
+
+
+class _PgConn:
+    """A psycopg connection with the small surface the migration steps and Database use."""
+
+    dialect = "postgres"
+
+    def __init__(self, url: str):
+        import psycopg
+        from psycopg.rows import dict_row
+
+        self._psycopg = psycopg
+        self._dict_row = dict_row
+        self._url = url
+        self.in_tx = False
+        self._conn = None
+        self._open()
+
+    def _open(self) -> None:
+        # prepare_threshold=None: no server side prepared statements, so a transaction pooler works too.
+        self._conn = self._psycopg.connect(
+            self._url, autocommit=True, row_factory=self._dict_row, prepare_threshold=None, connect_timeout=20
+        )
+
+    def close(self) -> None:
+        try:
+            if self._conn is not None:
+                self._conn.close()
+        except Exception:
+            pass
+
+    def _once(self, sql: str, params: tuple) -> list[Any]:
+        cur = self._conn.execute(pg_sql(sql, bool(params)), params if params else None)
+        return cur.fetchall() if cur.description is not None else []
+
+    def execute(self, sql: str, params: Iterable[Any] = ()) -> QueryResult:
+        params = tuple(params)
+        try:
+            return QueryResult(self._once(sql, params))
+        except (self._psycopg.OperationalError, self._psycopg.InterfaceError) as exc:
+            # A dropped connection (idle timeout, restart of the pooler). Safe to retry only
+            # outside a transaction, because inside one the earlier statements are already gone.
+            if self.in_tx or not (self._conn.closed or self._broken(exc)):
+                raise
+            log.warning("database connection lost, reconnecting")
+            self.close()
+            self._open()
+            return QueryResult(self._once(sql, params))
+
+    @staticmethod
+    def _broken(exc: Exception) -> bool:
+        text = str(exc).lower()
+        return any(word in text for word in ("closed", "terminat", "server closed", "connection", "ssl", "eof"))
+
+    def script(self, sql: str) -> None:
+        for statement in [part.strip() for part in sql.split(";") if part.strip()]:
+            self.execute(statement)
+
+
+class PostgresDatabase(_BaseDatabase):
+    dialect = "postgres"
+
+    def __init__(self, url: str):
+        super().__init__()
+        self._pg = _PgConn(url)
+        self.migrate()
+
+    def close(self) -> None:
         with self.write_lock:
-            self._conn.executescript(SCHEMA)
-            row = self._conn.execute(
-                "SELECT version FROM schema_migrations ORDER BY version DESC LIMIT 1"
-            ).fetchone()
-            current = row["version"] if row else 0
-            if row is None:
-                self._conn.execute(
-                    "INSERT INTO schema_migrations(version, applied_at) VALUES (?, ?)",
-                    (1, utc_now()),
-                )
-                current = 1
-            for version, step in MIGRATIONS:
-                if current >= version:
-                    continue
-                self._conn.execute("BEGIN IMMEDIATE")
-                try:
-                    step(self._conn)
-                    self._conn.execute(
-                        "INSERT INTO schema_migrations(version, applied_at) VALUES (?, ?)",
-                        (version, utc_now()),
-                    )
-                    self._conn.execute("COMMIT")
-                except BaseException:
-                    self._conn.execute("ROLLBACK")
-                    raise
-                current = version
+            self._pg.close()
 
-    def execute(self, sql: str, params: Iterable[Any] = ()) -> "QueryResult":
-        # Fetch immediately so no cursor is used after the connection lock is released.
-        with self.write_lock:
-            cur = self._conn.execute(sql, tuple(params))
-            if cur.description is None:
-                return QueryResult([])
-            return QueryResult(cur.fetchall())
+    def _run(self, sql: str, params: tuple) -> list[Any]:
+        return self._pg.execute(sql, params).fetchall()
 
-    def executemany(self, sql: str, seq: Iterable[Iterable[Any]]) -> "QueryResult":
-        with self.write_lock:
-            cur = self._conn.executemany(sql, seq)
-            if cur.description is None:
-                return QueryResult([])
-            return QueryResult(cur.fetchall())
+    def _run_many(self, sql: str, seq: list[tuple]) -> None:
+        for item in seq:
+            self._pg.execute(sql, item)
 
-    def commit(self) -> None:
-        # Autocommit mode: kept for compatibility. Critical sections use COMMIT.
-        with self.write_lock:
-            try:
-                self._conn.execute("COMMIT")
-            except sqlite3.OperationalError:
-                pass
+    def _begin(self) -> None:
+        self._pg.execute("BEGIN")
+        self._pg.in_tx = True
+        try:
+            self._pg.execute("SELECT pg_advisory_xact_lock(?)", (_PG_WRITE_LOCK_ID,))
+        except BaseException:
+            self._pg.in_tx = False
+            raise
 
-    def immediate(self):
-        return ImmediateTx(self)
+    def _commit(self) -> None:
+        try:
+            self._pg.execute("COMMIT")
+        finally:
+            self._pg.in_tx = False
+
+    def _rollback(self) -> None:
+        try:
+            self._pg.execute("ROLLBACK")
+        finally:
+            self._pg.in_tx = False
+
+    def _apply_schema(self) -> None:
+        self._pg.script(SCHEMA)
+
+    def _migration_conn(self) -> Any:
+        return self._pg
+
+
+def open_database(settings: Any) -> _BaseDatabase:
+    """Postgres when DATABASE_URL is set, otherwise the SQLite file under the data directory."""
+    url = getattr(settings, "database_url", None)
+    if url:
+        return PostgresDatabase(url)
+    return Database(settings.db_path)
 
 
 class ImmediateTx:
-    def __init__(self, db: Database):
+    def __init__(self, db: _BaseDatabase):
         self.db = db
 
-    def __enter__(self) -> Database:
+    def __enter__(self) -> _BaseDatabase:
         self.db.write_lock.acquire()
-        self.db.execute("BEGIN IMMEDIATE")
+        try:
+            self.db._begin()
+        except BaseException:
+            self.db.write_lock.release()
+            raise
         return self.db
 
     def __exit__(self, exc_type, exc, tb) -> None:
         try:
             if exc_type is None:
-                self.db.execute("COMMIT")
+                self.db._commit()
             else:
-                self.db.execute("ROLLBACK")
+                self.db._rollback()
         finally:
             self.db.write_lock.release()
 

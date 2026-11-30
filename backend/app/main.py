@@ -23,7 +23,7 @@ from . import photos as photos_mod
 from . import audio, exporter, review, storage, store
 from .audio import DecodeError
 from .config import Settings, load_settings
-from .db import Database
+from .db import open_database
 from .errors import (
     AppError,
     app_error_handler,
@@ -357,7 +357,7 @@ def create_app(
     settings = settings or load_settings()
     settings.data_dir.mkdir(parents=True, exist_ok=True)
     settings.media_dir.mkdir(parents=True, exist_ok=True)
-    db = Database(settings.db_path)
+    db = open_database(settings)
     ai = provider if provider is not None else provider_from_settings(settings)
     pipeline = Pipeline(db, settings.media_dir, ai)
     runner = JobRunner(pipeline, mode=worker_mode)

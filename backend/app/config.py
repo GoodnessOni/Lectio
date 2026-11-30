@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import os
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 
 
@@ -67,7 +67,7 @@ class Settings:
     max_recordings: int
     max_upload_bytes: int
     max_duration_sec: int
-    groq_api_key: str | None
+    groq_api_key: str | None = field(repr=False)
     groq_transcribe_model: str
     groq_chat_model: str
     groq_timeout_sec: float
@@ -81,6 +81,14 @@ class Settings:
     legacy_invite_role: str = "member"
     # Public address of this service, written into study packs so they can check for a newer version.
     public_url: str | None = None
+    # Hosted persistence. Both are off by default: SQLite and the local data directory are used.
+    # repr=False keeps the connection string and the key out of logs and tracebacks.
+    database_url: str | None = field(default=None, repr=False)
+    supabase_url: str | None = None
+    supabase_service_key: str | None = field(default=None, repr=False)
+    supabase_bucket: str = "lectio-media"
+    # Supabase Free refuses objects above 50 MB, so a larger file is stored as several parts.
+    storage_part_bytes: int = 40 * 1024 * 1024
 
     @property
     def db_path(self) -> Path:
@@ -91,8 +99,45 @@ class Settings:
         return self.data_dir / "media"
 
     @property
+    def storage_backend(self) -> str:
+        return "supabase" if self.supabase_url else "local"
+
+    @property
+    def database_backend(self) -> str:
+        return "postgres" if self.database_url else "sqlite"
+
+    @property
     def provider_configured(self) -> bool:
         return bool(self.groq_api_key)
+
+
+def _clean_env(name: str) -> str | None:
+    value = (os.environ.get(name) or "").strip()
+    return value or None
+
+
+def _postgres_url() -> str | None:
+    url = _clean_env("DATABASE_URL")
+    if url is None:
+        return None
+    if url.startswith("postgres://"):
+        url = "postgresql://" + url[len("postgres://"):]
+    if not url.startswith("postgresql://"):
+        raise RuntimeError("DATABASE_URL must be a postgresql:// connection string")
+    return url
+
+
+def _supabase_settings() -> tuple[str | None, str | None]:
+    url = _clean_env("SUPABASE_URL")
+    key = _clean_env("SUPABASE_SERVICE_KEY") or _clean_env("SUPABASE_SERVICE_ROLE_KEY")
+    if url is None and key is None:
+        return None, None
+    if url is None or key is None:
+        raise RuntimeError("Set both SUPABASE_URL and SUPABASE_SERVICE_KEY, or neither")
+    url = url.rstrip("/")
+    if not url.startswith(("https://", "http://")):
+        raise RuntimeError("SUPABASE_URL must start with https://")
+    return url, key
 
 
 def load_settings(data_dir: Path | None = None) -> Settings:
@@ -112,6 +157,8 @@ def load_settings(data_dir: Path | None = None) -> Settings:
             "http://localhost:5173,http://127.0.0.1:5173",
         )
     )
+    supabase_url, supabase_key = _supabase_settings()
+    bucket = _clean_env("SUPABASE_BUCKET") or "lectio-media"
     return Settings(
         data_dir=resolved_data,
         offline_reader_dir=reader,
@@ -134,4 +181,9 @@ def load_settings(data_dir: Path | None = None) -> Settings:
         transcribe_chunk_sec=_int_env("LECTIO_TRANSCRIBE_CHUNK_SEC", 600),
         legacy_invite_role=_role_env("LECTIO_LEGACY_INVITE_ROLE", "member"),
         public_url=(os.environ.get("LECTIO_PUBLIC_URL") or "").strip().rstrip("/") or None,
+        database_url=_postgres_url(),
+        supabase_url=supabase_url,
+        supabase_service_key=supabase_key,
+        supabase_bucket=bucket,
+        storage_part_bytes=_int_env("LECTIO_STORAGE_PART_BYTES", 40 * 1024 * 1024),
     )

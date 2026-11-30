@@ -1,3 +1,4 @@
+import pytest
 """Class > Subject > Lesson, and the owner / editor / member roles."""
 
 import sqlite3
@@ -293,6 +294,7 @@ def test_old_database_migrates_without_losing_anything(tmp_path):
     again.close()
 
 
+@pytest.mark.sqlite_only
 def test_migrated_members_claim_their_name_once(tmp_path, tmp_settings, provider, monkeypatch):
     from fastapi.testclient import TestClient
     from app.main import create_app
