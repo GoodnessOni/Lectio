@@ -4,6 +4,7 @@ import fs from 'node:fs';
 import {
   deviceKey, deviceLabel, authorizeUrl, redirectTarget, parseSignInHash, cleanAddress,
   worthKeeping, promptDue, dismissPrompt, progressKey, roleNotice, dayWord,
+  entryCopy, entryActionsHtml,
 } from '../src/account.js';
 
 const memory = () => { const m = new Map(); return { getItem: (k) => (m.has(k) ? m.get(k) : null), setItem: (k, v) => m.set(k, String(v)), removeItem: (k) => m.delete(k) }; };
@@ -71,4 +72,28 @@ test('app gates every account feature on the server config', () => {
   assert.ok((app.match(/authOn\(\)/g) || []).length >= 8);
   for (const text of fs.readFileSync(new URL('../src/account.js', import.meta.url), 'utf8').match(/—/g) || []) assert.fail('em dash');
   assert.ok(!/—/.test(app));
+});
+
+test('the start panel offers optional Google sign-in and never requires an account', () => {
+  assert.match(entryCopy({ authEnabled: true }), /Joining a class does not need an account/);
+  assert.match(entryCopy({ authEnabled: true }), /Sign in only to get your classes back/);
+  assert.match(entryCopy({ authEnabled: false }), /You do not need an account to join/);
+  const on = entryActionsHtml({ authEnabled: true });
+  assert.match(on, /data-action="start-join"/);
+  assert.match(on, /data-action="start-create"/);
+  assert.match(on, /data-action="account-signin" data-intent="restore">Sign in with Google/);
+  assert.ok(!/There is no separate account signup/.test(on));
+  const off = entryActionsHtml({ authEnabled: false });
+  assert.ok(!/account-signin/.test(off));
+  assert.ok(!/view-classes/.test(off));
+  const opened = entryActionsHtml({ authEnabled: true, canOpenClasses: true });
+  assert.match(opened, /data-action="view-classes">Your classes/);
+  assert.ok(!/account-signin/.test(opened));
+  const app = fs.readFileSync(new URL('../src/app.js', import.meta.url), 'utf8');
+  assert.match(app, /acct\.entryActionsHtml/);
+  assert.match(app, /action === 'view-classes'/);
+  assert.ok(!/There is no separate account signup/.test(app));
+  assert.ok(!/state\.auth\.restored\.length === 1/.test(app));
+  assert.match(app, /You are signed in, and this account has no classes yet/);
+  assert.ok(!/\u2014/.test(on + entryCopy({ authEnabled: true })));
 });

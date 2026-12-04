@@ -1951,6 +1951,31 @@ select.input { appearance: auto; }
 .welcome-note { color: var(--muted, #5b574d); margin: 0 0 18px; line-height: 1.5; }
 .welcome-about { margin-top: 10px; }
 
+/* Try on web / welcome entry: Join, Create, and optional Sign in. */
+.start-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 12px;
+  margin: 8px 0 16px;
+}
+.start-options .start-actions { margin-top: 0; }
+.start-actions .button,
+.welcome-card .start-actions .button {
+  min-height: var(--tap);
+  min-width: var(--tap);
+  font-size: var(--fs-base);
+}
+.start-note {
+  margin: 0;
+  color: var(--ink-2);
+  font-size: var(--fs-base);
+  line-height: 1.6;
+}
+.welcome-card .start-note { margin-bottom: 18px; color: var(--muted, #5b574d); }
+@media (max-width: 760px) {
+  .start-actions .button { flex: 1 1 100%; }
+}
+
 /* Add to this lesson: a guided path of four steps. Big targets, one line of help each. */
 .visually-hidden-input { position: absolute; width: 1px; height: 1px; opacity: 0; overflow: hidden; pointer-events: none; }
 .capture-steps { max-width: 720px; display: grid; gap: 22px; }

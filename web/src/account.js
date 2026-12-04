@@ -130,3 +130,20 @@ export function shortDate(iso) {
   if (Number.isNaN(when.getTime())) return '';
   return when.toLocaleDateString(undefined, { day: 'numeric', month: 'short', year: 'numeric' });
 }
+
+// Copy and buttons for the Try on web / welcome start panel. Sign-in is offered only when the class service has it on.
+export function entryCopy({ authEnabled = false } = {}) {
+  return authEnabled
+    ? 'Joining a class does not need an account. Sign in only to get your classes back on this phone.'
+    : 'Join with a class invitation, or create a class for your student group. You do not need an account to join.';
+}
+
+export function entryActionsHtml({ authEnabled = false, canOpenClasses = false } = {}) {
+  const signIn = !authEnabled
+    ? ''
+    : canOpenClasses
+      ? '<button type="button" class="button button-quiet" data-action="view-classes">Your classes</button>'
+      : '<button type="button" class="button button-quiet" data-action="account-signin" data-intent="restore">Sign in with Google</button>';
+  return `<div class="start-actions"><button type="button" class="button button-gold" data-action="start-join">Join a class <span aria-hidden="true">↗</span></button><button type="button" class="button button-quiet" data-action="start-create">Create a class <span aria-hidden="true">＋</span></button>${signIn}</div><p class="start-note">${entryCopy({ authEnabled })}</p>`;
+}
+

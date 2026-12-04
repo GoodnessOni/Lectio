@@ -341,7 +341,7 @@ function renderWelcome() {
   const body = opening
     ? `<p class="welcome-note" role="status">Opening your class...</p>`
     : (isApiMode()
-      ? `<div class="welcome-actions"><button type="button" class="button button-gold" data-action="start-join">Join a class <span>↗</span></button><button type="button" class="button button-quiet" data-action="start-create">Create a class <span>＋</span></button></div>${authOn() && !state.auth.account ? '<button type="button" class="inline-link welcome-restore" data-action="account-signin" data-intent="restore">New phone? Restore my classes</button>' : ''}<p class="welcome-note">Use your class invitation, or create a class for your student group. There is no separate account signup.</p>`
+      ? acct.entryActionsHtml({ authEnabled: authOn(), canOpenClasses: Array.isArray(state.auth.restored) })
       : `<p class="welcome-note">The shared class service is not connected at this address yet.</p><div class="welcome-actions"><button type="button" class="button button-quiet" data-action="modal-settings">Connection details</button></div>`);
   return `<section class="workspace-main welcome-main"><div class="welcome-card"><p class="eyebrow">LECTIO</p><h1>${opening ? 'Welcome back' : 'Open your class'}</h1>${body}<button type="button" class="inline-link welcome-about" data-action="about">About Lectio</button></div></section>`;
 }
@@ -1211,7 +1211,7 @@ function showModal(kind) {
     if (!isApiMode()) {
       body.innerHTML = `<div class="service-notice" role="status"><p class="service-state-kicker">CLASS CONNECTION</p><strong>Connect Lectio to your class.</strong><p>The shared class service is not available at this address yet. Once it is connected, you can join with your class invitation or create a class. You will not need a separate account.</p><button type="button" class="service-text-link" data-action="modal-settings">Connection details <span aria-hidden="true">↗</span></button></div>`;
     } else {
-      body.innerHTML = `<div class="start-options"><button type="button" class="button button-gold" data-action="start-join">Join a class <span>↗</span></button><button type="button" class="button button-quiet" data-action="start-create">Create a class <span>＋</span></button><p class="modal-foot">Use your class invitation or create a class for your student group. There is no separate account signup.</p></div>`;
+      body.innerHTML = `<div class="start-options">${acct.entryActionsHtml({ authEnabled: authOn(), canOpenClasses: Array.isArray(state.auth.restored) })}</div>`;
     }
   } else if (kind === 'app-status') {
     title.textContent = 'Install Lectio';
@@ -1224,7 +1224,7 @@ function showModal(kind) {
     if (!isApiMode()) {
       body.innerHTML = `<div class="service-notice" role="status"><strong>Class invitations cannot be checked at this address yet.</strong><p>The shared Lectio service has not been connected. Ask the person maintaining this site to complete the connection. You do not need to create an account.</p><button type="button" class="service-text-link" data-action="modal-settings">Connection details <span aria-hidden="true">↗</span></button></div><p class="modal-foot">Your class invitation will work here once the shared service is connected.</p>`;
     } else {
-      body.innerHTML = `<form class="modal-form" id="join-form"><label><span class="field-label">Class invitation</span><input class="input" id="join-token" required value="${esc(fromHash)}" placeholder="Paste the invitation shared by your class" autocomplete="off"/></label><label><span class="field-label">Your name</span><input class="input" id="join-name" required value="${esc(state.memberName)}" placeholder="Your name as classmates will see it"/></label><button class="button button-gold" type="submit">Join class <span>↗</span></button></form><p class="modal-foot">Your class invitation provides access. There is no separate account to create.</p>`;
+      body.innerHTML = `<form class="modal-form" id="join-form"><label><span class="field-label">Class invitation</span><input class="input" id="join-token" required value="${esc(fromHash)}" placeholder="Paste the invitation shared by your class" autocomplete="off"/></label><label><span class="field-label">Your name</span><input class="input" id="join-name" required value="${esc(state.memberName)}" placeholder="Your name as classmates will see it"/></label><button class="button button-gold" type="submit">Join class <span>↗</span></button></form><p class="modal-foot">Your class invitation provides access. You do not need an account to join.</p>`;
     }
   } else if (kind === 'create') {
     title.textContent = 'Create a class';
@@ -1437,8 +1437,8 @@ function renderDeviceRows() {
 function renderRestoredClasses() {
   const list = state.auth.restored;
   if (!list) return '';
-  if (!list.length) return '<section class="step account-step" aria-labelledby="acct-classes"><div class="step-head"><div><h2 class="step-title" id="acct-classes">Your classes</h2></div></div><p class="step-help">This account has no classes yet. Open a class invitation to join one, or create your own.</p></section>';
-  return `<section class="step account-step" aria-labelledby="acct-classes"><div class="step-head"><div><h2 class="step-title" id="acct-classes">Your classes</h2></div></div><p class="step-help">${list.length === 1 ? 'We found your class.' : `We found ${list.length} classes.`} Tap one to open it on this phone.</p><ul class="class-list">${list.map((item, index) => `<li class="class-row"><div><strong>${esc(item.class.name || 'A class')}</strong><small>You are ${esc(ROLE_LABELS[item.member.role] || 'a member')} as ${esc(item.member.displayName)}.</small></div><button class="button button-gold button-small" type="button" data-action="restore-open" data-index="${index}">${state.classInfo?.id === item.class.id ? 'Open again' : 'Open'}</button></li>`).join('')}</ul></section>`;
+  if (!list.length) return '<section class="step account-step" aria-labelledby="acct-classes"><div class="step-head"><div><h2 class="step-title" id="acct-classes" tabindex="-1">Your classes</h2></div></div><p class="step-help">You are signed in, and this account has no classes yet. That is fine. Join a class with an invitation, or create one for your student group.</p><div class="step-actions"><button type="button" class="button button-gold" data-action="start-join">Join a class</button><button type="button" class="button button-quiet" data-action="start-create">Create a class</button></div></section>';
+  return `<section class="step account-step" aria-labelledby="acct-classes"><div class="step-head"><div><h2 class="step-title" id="acct-classes" tabindex="-1">Your classes</h2></div></div><p class="step-help">${list.length === 1 ? 'We found your class.' : `We found ${list.length} classes.`} Tap one to open it on this phone.</p><ul class="class-list">${list.map((item, index) => `<li class="class-row"><div><strong>${esc(item.class.name || 'A class')}</strong><small>You are ${esc(ROLE_LABELS[item.member.role] || 'a member')} as ${esc(item.member.displayName)}.</small></div><button class="button button-gold button-small" type="button" data-action="restore-open" data-index="${index}">${state.classInfo?.id === item.class.id ? 'Open again' : 'Open'}</button></li>`).join('')}</ul></section>`;
 }
 function renderAccountPanel() {
   const auth = state.auth;
@@ -1504,7 +1504,7 @@ async function completeSignIn(token) {
     }
     render();
     await loadDevices(true);
-    if (!state.classInfo && state.auth.restored.length === 1) await openRestoredClass(0);
+    $('#acct-classes')?.focus({ preventScroll: true });
   } catch (error) {
     state.auth.busy = '';
     if (error.code === 'device_limit' && error.details) {
@@ -2845,6 +2845,7 @@ document.addEventListener('click', async (event) => {
     if (action === 'home') { setView(APP_LAUNCH && state.classInfo ? 'workspace' : HOME_VIEW); history.replaceState(null,'',location.pathname + location.search); }
     else if (action === 'about') { setView('landing'); }
     else if (action === 'account-signin') startSignIn(actionNode.dataset.intent);
+    else if (action === 'view-classes') { closeModal(); setView('account'); }
     else if (action === 'account-signout') signOut();
     else if (action === 'account-retry') await completeSignIn(state.auth.token);
     else if (action === 'devices-show') await loadDevices();

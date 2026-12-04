@@ -10,10 +10,12 @@ const memory = () => { const m = new Map(); return { getItem: (k) => (m.has(k) ?
 test('the tour has five short steps and no typographic dashes', () => {
   assert.equal(STEPS.length, 5);
   assert.equal(STEPS[0].title, 'Join or create a class');
+  assert.match(STEPS[0].body, /sign in with Google to get them back/);
+  assert.match(STEPS[0].body, /You do not need an invitation to sign in/);
   assert.match(STEPS[1].body, /Recordings page/);
   assert.match(STEPS[2].body, /photos of the board/);
   assert.match(STEPS[3].title, /notes and practice questions/);
-  assert.match(STEPS[4].body, /sign in with Google/);
+  assert.match(STEPS[4].body, /Sign in with Google on the start screen/);
   assert.match(STEPS[4].body, /optional/);
   const text = STEPS.map((step) => `${step.title} ${step.body}`).join('\n');
   assert.ok(!/\u2014/.test(text));

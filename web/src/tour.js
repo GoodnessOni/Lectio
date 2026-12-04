@@ -5,7 +5,7 @@ export const KEYS = { done: 'lectio.tourDone' };
 export const STEPS = [
   {
     title: 'Join or create a class',
-    body: 'If a classmate already set Lectio up, open the invitation they sent you. If you are starting the class record, create a class and share the invitation.',
+    body: 'If a classmate already set Lectio up, open the invitation they sent you. If you are starting the class record, create a class and share the invitation. If you already have classes on another phone, sign in with Google to get them back. You do not need an invitation to sign in.',
   },
   {
     title: 'Record a lecture',
@@ -21,7 +21,7 @@ export const STEPS = [
   },
   {
     title: 'Save your progress, if you want',
-    body: 'You can use Lectio without signing in. To keep your classes and answers if you change phones, sign in with Google. This step is optional.',
+    body: 'You can use Lectio without signing in. To get your classes and answers back on a new phone, choose Sign in with Google on the start screen. This step is optional.',
   },
 ];
 

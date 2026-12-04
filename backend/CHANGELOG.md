@@ -1,5 +1,13 @@
 # Lectio backend changelog
 
+## 2026-12-04 (Africa/Lagos) - Sign in on the start screen (web)
+
+- The Try on web start panel (Join a class and Create a class) now includes an optional Sign in with Google button when the class service has sign-in on. It uses the existing restore flow, so a returning student can see and open all their classes on a new phone without an invitation.
+- After sign-in, Lectio stays on the class list instead of opening a class automatically. If the account has no classes yet, a short empty state offers Join a class and Create a class.
+- The start-panel copy now says joining does not need an account, and that sign-in is only to get your classes back. Tour steps 1 and 5 mention this optional path.
+- Tests in `web/tests/account.test.mjs` and `web/tests/tour.test.mjs`.
+
+
 ## 2026-12-04 (Africa/Lagos) - first-run tour (web)
 
 - A short, skippable five-step tour now shows the first time someone enters the app on a device: join or create a class, record a lecture, add board photos and read the words on them, read the notes and practice questions, and optionally sign in with Google to save progress.
