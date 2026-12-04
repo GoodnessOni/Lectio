@@ -1,5 +1,13 @@
 # Lectio backend changelog
 
+## 2026-12-04 (Africa/Lagos) - first-run tour (web)
+
+- A short, skippable five-step tour now shows the first time someone enters the app on a device: join or create a class, record a lecture, add board photos and read the words on them, read the notes and practice questions, and optionally sign in with Google to save progress.
+- The choice to skip or finish is remembered on that device. Settings has a Show the tour again button.
+- The tour is a dialog with a focus trap, Escape to close, and labels for screen readers. Type stays at 18px for body text, with a 14px floor, 44px tap targets, and a phone-width layout at 100% zoom.
+- Tests in `web/tests/tour.test.mjs`.
+
+
 ## 2026-11-30 (Africa/Lagos) - more practice questions
 
 - The notes request now asks for a solid set of practice questions scaled to the lecture: 2 for under 100 spoken words up to 8 for about 1000 words and more. Mix of recall and application questions, 4 choices each, an explanation and citations.

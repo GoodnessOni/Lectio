@@ -2,6 +2,7 @@ import { initPwa, pwaState, onPwaChange, promptInstall, applyUpdate, dismissUpda
 import * as acct from './account.js';
 import * as board from './board.js';
 import { inviteUrl, shareMessage, whatsappUrl, parseInvite, qrSvg, qrPngBlob } from './share.js';
+import * as tour from './tour.js';
 const $ = (selector, root = document) => root.querySelector(selector);
 const $$ = (selector, root = document) => [...root.querySelectorAll(selector)];
 const STORE = {
@@ -63,6 +64,7 @@ const state = {
   activePhotoId: null,
   answers: {},
   currentModal: null,
+  tour: { open: false, step: 0, opener: null, skipAuto: false },
   recording: null,
   recordTimer: null,
   recordElapsedTimer: null,
@@ -1062,6 +1064,63 @@ function renderOffline() {
       <aside class="offline-warning"><b class="offline-warning-title">Staying up to date</b>The pack you download is revision ${esc(state.lecture.revision || 0)}${state.lecture.publishedAt ? `, published ${formatDate(String(state.lecture.publishedAt).slice(0, 10))}` : ''}. When you open it with an internet connection it checks whether a newer version exists and tells you. Without a connection it still opens, and says it could not check.<br><br><b class="offline-warning-title">How to open it</b>Download the ZIP, extract it, then open <code>index.html</code> in a laptop browser. The reader embeds its manifest and does not fetch it from <code>file://</code>. The contract does not guarantee that opening an extracted ZIP directly on a phone will work in every browser.<br/><br/>You can inspect these notes, transcript and practice questions without a network connection. A class export will also include its available source audio and board photos.</aside>
     </div>`;
 }
+
+function setTourPageInert(on) {
+  for (const node of document.querySelectorAll('#app > :not(#tour)')) {
+    if (on) { node.setAttribute('inert', ''); node.setAttribute('aria-hidden', 'true'); }
+    else { node.removeAttribute('inert'); node.removeAttribute('aria-hidden'); }
+  }
+}
+function renderTour() {
+  const root = $('#tour');
+  if (!root) return;
+  if (!state.tour.open) {
+    root.hidden = true;
+    root.innerHTML = '';
+    setTourPageInert(false);
+    return;
+  }
+  root.hidden = false;
+  root.innerHTML = tour.tourHtml(state.tour.step, { esc });
+  setTourPageInert(true);
+  const title = $('#tour-title', root);
+  if (title) title.focus({ preventScroll: true });
+}
+function openTour(step = 0) {
+  if (!state.tour.open) {
+    const active = document.activeElement;
+    state.tour.opener = active && active !== document.body ? active : null;
+  }
+  if (state.currentModal) closeModal();
+  state.tour.open = true;
+  state.tour.step = tour.clampStep(step);
+  renderTour();
+}
+function closeTour() {
+  if (!state.tour.open) return;
+  tour.markDone(localStorage);
+  state.tour.open = false;
+  state.tour.step = 0;
+  renderTour();
+  const opener = state.tour.opener;
+  state.tour.opener = null;
+  if (opener && opener.isConnected && typeof opener.focus === 'function') opener.focus({ preventScroll: true });
+}
+function moveTour(delta) {
+  if (!state.tour.open) return;
+  state.tour.step = tour.clampStep(state.tour.step + delta);
+  renderTour();
+}
+// First visit only, once this device has entered the app, and never on top of a join or sign-in step.
+function maybeOfferTour() {
+  if (state.tour.open || state.view === 'landing' || state.opening || state.tour.skipAuto) return false;
+  if (state.currentModal && state.currentModal !== 'start') return false;
+  if (state.auth.busy) return false;
+  if (!tour.shouldShow(localStorage)) return false;
+  openTour(0);
+  return true;
+}
+
 function renderSettings() {
   const initialConnectionStatus = isApiMode()
     ? 'Address saved. Test the connection to confirm the service is reachable.'
@@ -1093,6 +1152,15 @@ function renderSettings() {
           <p>${pwaState().standalone ? 'Installed on this device.' : 'Not installed.'} App version ${esc(pwaState().version || 'unknown')}.</p>
           <div class="record-row"><button class="button button-quiet button-small" type="button" data-action="pwa-check">Check for a new version</button><button class="inline-link" type="button" data-action="app-status">How to install</button></div>
           <p class="microcopy" id="pwa-check-status" role="status" aria-live="polite"></p>
+        </div>
+      </section>
+      <section class="connection-row" aria-labelledby="connection-tour-title">
+        <div class="connection-copy">
+          <h2 id="connection-tour-title">A short tour</h2>
+          <p>See how to join a class, record a lesson, add board photos, and study the notes and practice questions.</p>
+        </div>
+        <div class="connection-detail">
+          <button class="button button-quiet" type="button" data-action="tour-replay">Show the tour again</button>
         </div>
       </section>
       <section class="connection-row" aria-labelledby="connection-legal-title">
@@ -1206,6 +1274,11 @@ function closeModal() {
 }
 // Escape closes the dialog and Tab stays inside it while it is open.
 document.addEventListener('keydown', (event) => {
+  const tourRoot = $('#tour');
+  if (tourRoot && !tourRoot.hidden) {
+    tour.handleKeys(event, tourRoot, { onEscape: closeTour });
+    return;
+  }
   const modal = $('#modal');
   if (!modal || modal.hidden) return;
   if (event.key === 'Escape') { event.preventDefault(); closeModal(); return; }
@@ -1503,17 +1576,17 @@ async function openPendingLesson() {
 // "Try on web" and every other way into the app: reopen the saved class when this device has one,
 // otherwise show the app's start screen with the choice to join or create.
 async function openApp() {
-  if (state.classInfo) { setView('workspace'); return; }
+  if (state.classInfo) { setView('workspace'); maybeOfferTour(); return; }
   if (hasSavedClass()) {
     state.opening = true;
     setView('welcome');
     await restoreSavedClass();
     state.opening = false;
-    if (state.view === 'welcome') { render(); showModal('start'); }
+    if (state.view === 'welcome') { render(); if (!maybeOfferTour()) showModal('start'); }
     return;
   }
   setView('welcome');
-  showModal('start');
+  if (!maybeOfferTour()) showModal('start');
 }
 async function restoreSavedClass() {
   if (!isApiMode() || (initialToken && !alreadyInClass) || (!state.token && !state.memberToken)) return;
@@ -2780,6 +2853,10 @@ document.addEventListener('click', async (event) => {
     else if (action === 'device-remove-yes') await removeDevice(actionNode.dataset.device);
     else if (action === 'restore-open') await openRestoredClass(Number(actionNode.dataset.index));
     else if (action === 'prompt-dismiss') { acct.dismissPrompt(localStorage); render(); }
+    else if (action === 'tour-skip' || action === 'tour-done') closeTour();
+    else if (action === 'tour-next') moveTour(1);
+    else if (action === 'tour-back') moveTour(-1);
+    else if (action === 'tour-replay') openTour(0);
     else if (action === 'start-open') await openApp();
     else if (action === 'app-status') showModal('app-status');
     else if (action === 'start-join') showModal('join');
@@ -2916,7 +2993,7 @@ document.addEventListener('change', async (event) => {
 const signInReturn = acct.parseSignInHash(location.hash);
 if (signInReturn) history.replaceState(null, '', acct.cleanAddress(location));
 const returningFromSignIn = Boolean(signInReturn) || new URLSearchParams(location.search).get('signin') === '1';
-if (returningFromSignIn) { if (!signInReturn) history.replaceState(null, '', acct.cleanAddress(location)); state.view = 'welcome'; }
+if (returningFromSignIn) { if (!signInReturn) history.replaceState(null, '', acct.cleanAddress(location)); state.view = 'welcome'; state.tour.skipAuto = true; }
 const initialParams = new URLSearchParams(location.hash.slice(1));
 const initialToken = initialParams.get('token');
 state.pendingLessonId = initialParams.get('lesson') || '';
@@ -2957,6 +3034,7 @@ if (!initialToken || alreadyInClass) {
   restoreSavedClass().finally(() => {
     // A saved class that could not be reopened leaves the start screen, not the introduction page.
     if (state.opening) { state.opening = false; if (state.view === 'welcome') render(); }
+    maybeOfferTour();
   });
 }
 // Ask the class service whether sign-in is switched on. Until it says yes, none of the sign-in screens exist.
